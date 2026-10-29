@@ -838,4 +838,48 @@ contract PoolLiquidationTest is Test {
         assertEq(afterData.availableBorrowsWad, 0);
         assertEq(afterData.healthFactorWad, 0.76e18);
     }
+
+    function test_liquidation_canLeaveUncollateralizedDebt() public {
+        _setupUsdcLoan();
+
+        DataTypes.ReserveData memory usdcReserve = pool.getReserveData(address(usdc));
+
+        DataTypes.ReserveData memory wethReserve = pool.getReserveData(address(weth));
+
+        ScaledDebtToken debtToken = ScaledDebtToken(usdcReserve.debtToken);
+
+        ScaledSupplyToken supplyToken = ScaledSupplyToken(wethReserve.supplyToken);
+
+        // WETH price collapses from $2,000 to $420.
+        wethFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 2, answer: 420e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 2
+            })
+        );
+
+        // Charlie funds the liquidation.
+        usdc.mint(charlie, 400e6);
+
+        vm.startPrank(charlie);
+        usdc.approve(address(pool), 400e6);
+
+        (uint256 repaid, uint256 seized) =
+            pool.liquidationCall(address(weth), address(usdc), alice, type(uint256).max, false);
+        vm.stopPrank();
+
+        assertEq(repaid, 400e6);
+        assertEq(seized, 1 ether);
+
+        // All borrower collateral has been exhausted.
+        assertEq(supplyToken.scaledBalanceOf(alice), 0);
+        assertFalse(pool.isUsingAsCollateral(alice, address(weth)));
+
+        // Outstanding debt remains.
+        assertEq(debtToken.balanceOf(alice), 600e6);
+        assertEq(pool.totalDebt(address(usdc)), 600e6);
+
+        // The Pool still accounts for the remaining debt.
+        assertEq(pool.availableLiquidity(address(usdc)), 1400e6);
+        assertEq(usdc.balanceOf(usdcReserve.supplyToken), 1400e6);
+    }
 }
