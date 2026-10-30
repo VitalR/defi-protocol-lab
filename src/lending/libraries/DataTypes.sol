@@ -20,6 +20,7 @@ library DataTypes {
         uint256 currentLiquidityRate;
         uint256 reserveFactor;
         uint256 lastUpdateTimestamp;
+        uint256 deficit; // Recognized bad debt, in underlying smallest units.
     }
 
     struct ReserveConfiguration {

@@ -21,6 +21,8 @@ interface IPool {
 
     function setReservePause(address asset, bool paused) external;
 
+    function setDeficitBackstop(address backstop) external;
+
     function supply(address asset, uint256 amount, address onBehalfOf) external;
 
     function withdraw(address asset, uint256 amount, address to) external returns (uint256 withdrawn);

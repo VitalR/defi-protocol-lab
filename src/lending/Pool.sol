@@ -50,6 +50,10 @@ contract Pool is IPool, ReentrancyGuard {
     error BorrowCapExceeded(address asset, uint256 cap, uint256 projectedDebt);
     error ReserveFrozen(address asset);
     error ReservePaused(address asset);
+    error OnlyDeficitBackstop(address caller);
+    error DeficitNotFound(address asset);
+    error CoverageExceedsDeficit(uint256 requested, uint256 available);
+    error CoverageTooSmall();
 
     event ReserveInitialized(
         address indexed asset, address indexed supplyToken, address indexed debtToken, uint8 decimals
@@ -88,6 +92,8 @@ contract Pool is IPool, ReentrancyGuard {
     );
     event MintedToTreasury(address indexed asset, address indexed treasury, uint256 actualAmount, uint256 scaledAmount);
     event UserCollateralUsageChanged(address indexed user, address indexed asset, bool enabled);
+    event DeficitCreated(address indexed asset, address indexed user, uint256 amount);
+    event DeficitCovered(address indexed asset, address indexed backstop, uint256 amount, uint256 scaledSharesBurned);
 
     uint256 public constant BASE_RATE = 0.02e18; // 2%
     uint256 public constant SLOPE1 = 0.04e18; // 4%;  slope1 - pre-kink slope
@@ -101,6 +107,8 @@ contract Pool is IPool, ReentrancyGuard {
     uint256 public constant CLOSE_FACTOR_HF_THRESHOLD = 0.95e18;
 
     IPoolAddressProvider public immutable override ADDRESSES_PROVIDER;
+
+    address public deficitBackstop;
 
     mapping(address asset => DataTypes.ReserveData reserve) internal _reserves;
     address[] internal _reservesList;
@@ -230,6 +238,46 @@ contract Pool is IPool, ReentrancyGuard {
         reserve.configuration.paused = paused;
 
         emit ReservePauseUpdated(asset, paused);
+    }
+
+    function setDeficitBackstop(address newBackstop) external onlyConfigurator {
+        require(newBackstop != address(0), ZeroAddress());
+        deficitBackstop = newBackstop;
+    }
+
+    function coverDeficit(address asset, uint256 scaledShares) external nonReentrant returns (uint256 covered) {
+        require(msg.sender == deficitBackstop, OnlyDeficitBackstop(msg.sender));
+        require(scaledShares > 0, ZeroAmount());
+
+        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
+        require(!reserve.configuration.paused, ReservePaused(asset));
+
+        _accrueReserve(asset);
+
+        uint256 deficit = reserve.state.deficit;
+        require(deficit > 0, DeficitNotFound(asset));
+
+        ScaledSupplyToken supplyToken = ScaledSupplyToken(reserve.supplyToken);
+
+        uint256 scaledSupplyBefore = supplyToken.scaledTotalSupply();
+        uint256 index = reserve.state.liquidityIndex;
+
+        uint256 claimsBefore = Math.mulDiv(scaledSupplyBefore, index, 1e18, Math.Rounding.Floor);
+
+        supplyToken.burnScaled(msg.sender, scaledShares);
+
+        uint256 claimsAfter = Math.mulDiv(supplyToken.scaledTotalSupply(), index, 1e18, Math.Rounding.Floor);
+
+        covered = claimsBefore - claimsAfter;
+
+        require(covered > 0, CoverageTooSmall());
+        require(covered <= deficit, CoverageExceedsDeficit(covered, deficit));
+
+        reserve.state.deficit = deficit - covered;
+
+        _updateRates(asset);
+
+        emit DeficitCovered(asset, msg.sender, covered, scaledShares);
     }
 
     function supply(address asset, uint256 amount, address onBehalfOf) external nonReentrant {
@@ -530,6 +578,9 @@ contract Pool is IPool, ReentrancyGuard {
             _setUserUseReserveAsCollateral(user, collateralAsset, false);
         }
 
+        // Recognize residual debt only if no collateral remains.
+        _recognizeBadDebtIfNoCollateral(user);
+
         _updateRates(debtAsset);
 
         if (collateralAsset != debtAsset) {
@@ -740,6 +791,38 @@ contract Pool is IPool, ReentrancyGuard {
         reserve.state.currentLiquidityRate = newLiquidityRate;
     }
 
+    function _recognizeBadDebtIfNoCollateral(address user) internal {
+        if (_hasAnySupply(user)) return;
+
+        for (uint256 i; i < _reservesList.length; ++i) {
+            address asset = _reservesList[i];
+            DataTypes.ReserveData storage reserve = _reserves[asset];
+
+            ScaledDebtToken debtToken = ScaledDebtToken(reserve.debtToken);
+            uint256 scaledDebt = debtToken.scaledBalanceOf(user);
+
+            if (scaledDebt == 0) continue;
+
+            _accrueReserve(asset);
+
+            uint256 index = reserve.state.borrowIndex;
+
+            uint256 debtBefore = _totalDebtAtIndex(asset, index);
+
+            debtToken.burnScaled(user, scaledDebt);
+
+            uint256 debtAfter = _totalDebtAtIndex(asset, index);
+
+            uint256 recognized = debtBefore - debtAfter;
+
+            reserve.state.deficit += recognized;
+
+            _updateRates(asset);
+
+            emit DeficitCreated(asset, user, recognized);
+        }
+    }
+
     function _previewBorrowIndex(address asset, uint256 timestamp) internal view returns (uint256) {
         DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
 
@@ -830,22 +913,6 @@ contract Pool is IPool, ReentrancyGuard {
         );
     }
 
-    // function _liquidityRate(address asset, uint256 borrowRateWad, uint256 utilizationWad)
-    //     internal
-    //     view
-    //     returns (uint256)
-    // {
-    //     if (utilizationWad == 0) return 0;
-
-    //     uint256 grossRate = Math.mulDiv(borrowRateWad, utilizationWad, DecimalMath.WAD, Math.Rounding.Trunc);
-
-    //     DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-    //     uint256 share = DecimalMath.WAD - reserve.state.reserveFactor;
-
-    //     return Math.mulDiv(grossRate, share, DecimalMath.WAD, Math.Rounding.Trunc);
-    // }
-
     function _scaledDebtToActual(uint256 scaledDebt, uint256 index) internal pure returns (uint256) {
         return Math.mulDiv(scaledDebt, index, DecimalMath.WAD, Math.Rounding.Ceil);
     }
@@ -870,6 +937,18 @@ contract Pool is IPool, ReentrancyGuard {
 
     function _currentLiquidityIndex(address asset) internal view returns (uint256) {
         return _previewLiquidityIndex(asset, block.timestamp);
+    }
+
+    function _hasAnySupply(address user) internal view returns (bool) {
+        for (uint256 i; i < _reservesList.length; ++i) {
+            DataTypes.ReserveData storage reserve = _reserves[_reservesList[i]];
+
+            if (ScaledSupplyToken(reserve.supplyToken).scaledBalanceOf(user) != 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     function _hasDebt(address user) internal view returns (bool) {

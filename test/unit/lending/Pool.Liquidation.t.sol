@@ -584,8 +584,13 @@ contract PoolLiquidationTest is Test {
         assertEq(weth.balanceOf(wethReserve.supplyToken), 0);
 
         // Remaining debt is preserved.
-        assertEq(debtToken.balanceOf(alice), 800e6);
-        assertEq(pool.totalDebt(address(usdc)), 800e6);
+        assertEq(debtToken.balanceOf(alice), 0);
+        assertEq(debtToken.scaledBalanceOf(alice), 0);
+
+        assertEq(pool.totalDebt(address(usdc)), 0e6);
+
+        assertEq(pool.getReserveData(address(usdc)).state.deficit, 800e6);
+
         assertEq(pool.availableLiquidity(address(usdc)), 1200e6);
         assertEq(usdc.balanceOf(usdcReserve.supplyToken), 1200e6);
     }
@@ -874,9 +879,10 @@ contract PoolLiquidationTest is Test {
         assertEq(supplyToken.scaledBalanceOf(alice), 0);
         assertFalse(pool.isUsingAsCollateral(alice, address(weth)));
 
-        // Outstanding debt remains.
-        assertEq(debtToken.balanceOf(alice), 600e6);
-        assertEq(pool.totalDebt(address(usdc)), 600e6);
+        assertEq(debtToken.balanceOf(alice), 0);
+        assertEq(debtToken.scaledBalanceOf(alice), 0);
+
+        assertEq(pool.getReserveData(address(usdc)).state.deficit, 600e6);
 
         // The Pool still accounts for the remaining debt.
         assertEq(pool.availableLiquidity(address(usdc)), 1400e6);

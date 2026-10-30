@@ -72,4 +72,13 @@ contract PoolConfigurator is Ownable2Step {
 
         IPool(pool).setReservePause(asset, paused);
     }
+
+    function setDeficitBackstop(address backstop) external onlyOwner {
+        require(backstop != address(0), ZeroAddress());
+
+        address pool = ADDRESSES_PROVIDER.getPool();
+        require(pool != address(0), PoolNotConfigured());
+
+        IPool(pool).setDeficitBackstop(backstop);
+    }
 }
