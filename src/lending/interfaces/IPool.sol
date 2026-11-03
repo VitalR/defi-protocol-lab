@@ -49,6 +49,8 @@ interface IPool {
 
     function ADDRESSES_PROVIDER() external view returns (IPoolAddressProvider);
 
+    function availableLiquidity(address asset) external view returns (uint256);
+
     function getUserAccountData(address user) external view returns (DataTypes.AccountData memory);
 
     function getReserveData(address asset) external view returns (DataTypes.ReserveData memory);

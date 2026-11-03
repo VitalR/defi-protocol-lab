@@ -41,17 +41,9 @@ contract PoolBadDebtTest is Test {
     address bob = address(0x1002);
     address charlie = address(0x1003);
 
-    event LiquidationCall(
-        address indexed collateralAsset,
-        address indexed debtAsset,
-        address indexed user,
-        uint256 debtRepaid,
-        uint256 collateralSeized,
-        address liquidator,
-        bool receiveSupplyToken
-    );
     event DeficitCreated(address indexed asset, address indexed user, uint256 amount);
     event DeficitCovered(address indexed asset, address indexed backstop, uint256 amount, uint256 scaledSharesBurned);
+    event DeficitBackstopUpdated(address indexed previous, address indexed current);
 
     function setUp() public {
         provider = new PoolAddressProvider(admin);

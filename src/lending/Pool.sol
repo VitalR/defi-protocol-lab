@@ -94,6 +94,7 @@ contract Pool is IPool, ReentrancyGuard {
     event UserCollateralUsageChanged(address indexed user, address indexed asset, bool enabled);
     event DeficitCreated(address indexed asset, address indexed user, uint256 amount);
     event DeficitCovered(address indexed asset, address indexed backstop, uint256 amount, uint256 scaledSharesBurned);
+    event DeficitBackstopUpdated(address indexed previous, address indexed current);
 
     uint256 public constant BASE_RATE = 0.02e18; // 2%
     uint256 public constant SLOPE1 = 0.04e18; // 4%;  slope1 - pre-kink slope
@@ -242,7 +243,11 @@ contract Pool is IPool, ReentrancyGuard {
 
     function setDeficitBackstop(address newBackstop) external onlyConfigurator {
         require(newBackstop != address(0), ZeroAddress());
+
+        address previous = deficitBackstop;
         deficitBackstop = newBackstop;
+
+        emit DeficitBackstopUpdated(previous, newBackstop);
     }
 
     function coverDeficit(address asset, uint256 scaledShares) external nonReentrant returns (uint256 covered) {
