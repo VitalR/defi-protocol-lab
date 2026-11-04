@@ -5,6 +5,7 @@ import { Test } from "@forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/interfaces/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { Spender } from "src/security/approvals/Spender.sol";
+import { AllowanceManager } from "src/security/approvals/AllowanceManager.sol";
 import { MockERC20 } from "test/mocks/MockERC20.sol";
 
 contract ApprovalsTest is Test {
@@ -173,5 +174,26 @@ contract ApprovalsTest is Test {
         assertEq(token.balanceOf(alice), 0);
 
         assertEq(token.allowance(alice, address(spender)), type(uint256).max);
+    }
+
+    function test_contractDecreasesAllowanceByDelta() public {
+        AllowanceManager manager = new AllowanceManager(IERC20(address(token)));
+
+        token.mint(address(manager), 200 ether);
+
+        manager.setAllowance(bob, 100 ether);
+
+        assertEq(token.allowance(address(manager), bob), 100 ether);
+
+        // Bob already spends 40.
+        vm.prank(bob);
+        token.transferFrom(address(manager), bob, 40 ether);
+
+        assertEq(token.allowance(address(manager), bob), 60 ether);
+
+        // Manager reduces CURRENT allowance by 50.
+        manager.decreaseAllowance(bob, 50 ether);
+
+        assertEq(token.allowance(address(manager), bob), 10 ether);
     }
 }
