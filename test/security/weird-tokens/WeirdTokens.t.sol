@@ -158,7 +158,6 @@ contract WeirdTokensTest is Test {
         assertEq(mockFeeOnTransferERC20.balanceOf(address(mockFeeOnTransferERC20)), 200);
     }
 
-    
     function test_tokenTransferCanTriggerCallbackBeforeDepositFinishes() public {
         MockCallbackERC20 mockCallbackERC20 = new MockCallbackERC20();
 
