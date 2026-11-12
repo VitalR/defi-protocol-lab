@@ -699,4 +699,59 @@ contract StaticATokenTest is Test {
         assertEq(stataUSDC.balanceOf(bob), bobSharesBefore - burnedShares);
         assertEq(usdc.balanceOf(charlie), assets);
     }
+
+    function test_redeemATokens_returnsATokensWithoutWithdrawingUSDC() public {
+        _setupFundedStaticPosition();
+
+        uint256 shares = 400e6;
+        uint256 expectedAssets = stataUSDC.previewRedeem(shares);
+
+        uint256 cashBefore = pool.availableLiquidity(address(usdc));
+        uint256 bobUSDCBefore = usdc.balanceOf(bob);
+        uint256 bobATokenBefore = aUSDC.balanceOf(bob);
+
+        vm.prank(bob);
+        uint256 received = stataUSDC.redeemATokens(shares, bob, bob);
+
+        assertEq(received, expectedAssets);
+        assertEq(stataUSDC.balanceOf(bob), 600e6);
+
+        assertEq(aUSDC.balanceOf(bob), bobATokenBefore + received);
+
+        assertEq(usdc.balanceOf(bob), bobUSDCBefore);
+        assertEq(pool.availableLiquidity(address(usdc)), cashBefore);
+    }
+
+    function test_redeemATokens_withHithLiquidityIndex() public {
+        _setupUsdcLoanViaStaticAToken();
+        _advanceOneYear();
+
+        uint256 shares = 300e6;
+        uint256 expectedAssets = stataUSDC.previewRedeem(shares);
+
+        uint256 scaledBefore = aUSDC.scaledBalanceOf(address(stataUSDC));
+
+        uint256 backingBefore = stataUSDC.totalAssets();
+        uint256 supplyBefore = stataUSDC.totalSupply();
+        uint256 cashBefore = pool.availableLiquidity(address(usdc));
+
+        vm.prank(bob);
+        uint256 received = stataUSDC.redeemATokens(shares, bob, bob);
+
+        uint256 scaledAfter = aUSDC.scaledBalanceOf(address(stataUSDC));
+
+        assertEq(received, expectedAssets);
+        assertEq(stataUSDC.totalSupply(), supplyBefore - shares);
+
+        assertLt(scaledAfter, scaledBefore);
+        assertLt(stataUSDC.totalAssets(), backingBefore);
+
+        assertEq(pool.availableLiquidity(address(usdc)), cashBefore);
+
+        uint256 index = pool.currentLiquidityIndex(address(usdc));
+
+        uint256 expectedScaled = Math.mulDiv(received, 1e18, index, Math.Rounding.Ceil);
+
+        assertEq(scaledBefore - scaledAfter, expectedScaled);
+    }
 }

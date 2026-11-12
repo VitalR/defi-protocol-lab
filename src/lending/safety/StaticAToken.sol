@@ -15,8 +15,13 @@ contract StaticAToken is ERC4626, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     error ZeroAddress();
+    error ZeroAmount();
     error InvalidAToken(address aToken);
     error InvalidPool(address pool);
+
+    event RedeemATokens(
+        address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares
+    );
 
     IERC20 public immutable UNDERLYING;
     IPool public immutable POOL;
@@ -98,6 +103,30 @@ contract StaticAToken is ERC4626, ReentrancyGuard {
         IERC20(asset()).safeTransfer(receiver, assets);
 
         emit Withdraw(caller, receiver, owner, assets, shares);
+    }
+
+    function redeemATokens(uint256 shares, address receiver, address owner)
+        external
+        nonReentrant
+        returns (uint256 aTokenAssets)
+    {
+        require(shares > 0, ZeroAmount());
+        require(receiver != address(0) && owner != address(0), ZeroAddress());
+
+        if (msg.sender != owner) {
+            _spendAllowance(owner, msg.sender, shares);
+        }
+
+        // Nominal aUSDC amount corresponding to static shares.
+        aTokenAssets = previewRedeem(shares);
+        require(aTokenAssets > 0, ZeroAmount());
+
+        _burn(owner, shares);
+
+        // Transfer aUSDC, not USDC.
+        IERC20(address(A_TOKEN)).safeTransfer(receiver, aTokenAssets);
+
+        emit RedeemATokens(msg.sender, receiver, owner, aTokenAssets, shares);
     }
 
     function maxRedeem(address owner) public view override returns (uint256) {

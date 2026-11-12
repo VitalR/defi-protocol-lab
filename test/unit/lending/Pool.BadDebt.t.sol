@@ -432,4 +432,198 @@ contract PoolBadDebtTest is Test {
 
         assertEq(vdUSDC.scaledBalanceOf(alice), 0);
     }
+
+    // Supply → Borrow → Liquidation → Deficit Recognition → Deficit Coverage
+
+    // Stakers
+    // │
+    // ▼
+    // StakeToken holds stataUSDC
+    // │
+    // ▼
+    // UmbrellaCore calls StakeToken.slash()
+    // │
+    // ▼
+    // UmbrellaCore receives stataUSDC
+    // │
+    // ▼
+    // StaticAToken.redeemATokens()
+    // │
+    // ▼
+    // UmbrellaCore receives aUSDC
+    // │
+    // ▼
+    // Pool.coverDeficit()
+    // │
+    // ▼
+    // aUSDC claims burned
+
+    address umbrella = address(0x1004);
+
+    function _setupRecognizedUsdcDeficit() internal {
+        _setupUsdcLoan();
+
+        // Price collapse.
+        wethFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 2, answer: 420e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 2
+            })
+        );
+
+        usdc.mint(charlie, 400e6);
+
+        vm.startPrank(charlie);
+        usdc.approve(address(pool), 400e6);
+
+        pool.liquidationCall(address(weth), address(usdc), alice, type(uint256).max, false);
+
+        vm.stopPrank();
+    }
+
+    function _setupUmbrellaStake() internal {
+        usdc.mint(umbrella, 600e6);
+
+        vm.startPrank(umbrella);
+        usdc.approve(address(pool), 600e6);
+        pool.supply(address(usdc), 600e6, umbrella);
+        vm.stopPrank();
+    }
+
+    function test_coverDeficit_burnsOwnClaims() public {
+        _setupRecognizedUsdcDeficit();
+        _setupUmbrellaStake();
+
+        // The uncollectible debt is recognized at reserve level.
+        DataTypes.ReserveData memory reserve = pool.getReserveData(address(usdc));
+
+        assertEq(reserve.state.deficit, 600e6);
+
+        // Recognition does not transfer underlying or restore missing liquidity.
+        assertEq(pool.availableLiquidity(address(usdc)), 2000e6);
+        assertEq(usdc.balanceOf(reserve.supplyToken), 2000e6);
+
+        ScaledSupplyToken aUSDC = ScaledSupplyToken(reserve.supplyToken);
+
+        assertEq(aUSDC.totalSupply(), 2600e6);
+
+        assertEq(aUSDC.balanceOf(bob), 2000e6);
+
+        uint256 deficitBefore = pool.getReserveData(address(usdc)).state.deficit;
+
+        uint256 cashBefore = pool.availableLiquidity(address(usdc));
+
+        uint256 bobClaimsBefore = aUSDC.balanceOf(bob);
+
+        uint256 totalClaimsBefore = aUSDC.totalSupply();
+
+        uint256 scaledToBurn = aUSDC.scaledBalanceOf(umbrella);
+
+        vm.prank(address(configurator));
+        pool.setDeficitBackstop(umbrella);
+
+        vm.prank(umbrella);
+        uint256 covered = pool.coverDeficit(address(usdc), scaledToBurn);
+
+        assertEq(covered, 600e6);
+
+        assertEq(pool.getReserveData(address(usdc)).state.deficit, deficitBefore - covered);
+
+        assertEq(pool.availableLiquidity(address(usdc)), cashBefore);
+
+        assertEq(aUSDC.balanceOf(bob), bobClaimsBefore);
+
+        assertEq(aUSDC.totalSupply(), totalClaimsBefore - covered);
+
+        assertEq(aUSDC.scaledBalanceOf(umbrella), 0);
+    }
+
+    function test_coverDeficit_revertsUnauthorized() public {
+        _setupRecognizedUsdcDeficit();
+        _setupUmbrellaStake();
+
+        DataTypes.ReserveData memory reserve = pool.getReserveData(address(usdc));
+
+        assertEq(reserve.state.deficit, 600e6);
+
+        assertEq(pool.availableLiquidity(address(usdc)), 2000e6);
+        assertEq(usdc.balanceOf(reserve.supplyToken), 2000e6);
+
+        vm.prank(address(configurator));
+        pool.setDeficitBackstop(umbrella);
+
+        vm.prank(charlie);
+        vm.expectRevert(abi.encodeWithSelector(Pool.OnlyDeficitBackstop.selector, address(charlie)));
+        pool.coverDeficit(address(usdc), 600e6);
+    }
+
+    function test_coverDeficit_atRaisedIndex() public {
+        _setupUsdcLoan();
+
+        skip(365 days);
+
+        // Price collapse.
+        wethFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 2, answer: 420e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 2
+            })
+        );
+
+        usdcFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 2, answer: 1e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 2
+            })
+        );
+
+        usdc.mint(charlie, 400e6);
+
+        vm.startPrank(charlie);
+        usdc.approve(address(pool), 400e6);
+
+        pool.liquidationCall(address(weth), address(usdc), alice, type(uint256).max, false);
+
+        vm.stopPrank();
+
+        _setupUmbrellaStake();
+
+        DataTypes.ReserveData memory reserve = pool.getReserveData(address(usdc));
+
+        ScaledSupplyToken aUSDC = ScaledSupplyToken(reserve.supplyToken);
+
+        uint256 index = pool.currentLiquidityIndex(address(usdc));
+
+        assertGt(index, 1e18);
+
+        uint256 deficitBefore = reserve.state.deficit;
+        uint256 cashBefore = pool.availableLiquidity(address(usdc));
+
+        uint256 bobClaimsBefore = aUSDC.balanceOf(bob);
+        uint256 totalClaimsBefore = aUSDC.totalSupply();
+
+        uint256 scaledToBurn = aUSDC.scaledBalanceOf(umbrella);
+
+        assertGt(deficitBefore, 0);
+        assertGt(scaledToBurn, 0);
+
+        vm.prank(address(configurator));
+        pool.setDeficitBackstop(umbrella);
+
+        vm.prank(umbrella);
+        uint256 covered = pool.coverDeficit(address(usdc), scaledToBurn);
+
+        uint256 deficitAfter = pool.getReserveData(address(usdc)).state.deficit;
+
+        uint256 totalClaimsAfter = aUSDC.totalSupply();
+
+        assertGt(covered, 0);
+
+        assertEq(covered, totalClaimsBefore - totalClaimsAfter);
+
+        assertEq(deficitBefore - deficitAfter, covered);
+
+        assertEq(pool.availableLiquidity(address(usdc)), cashBefore);
+
+        assertEq(aUSDC.balanceOf(bob), bobClaimsBefore);
+
+        assertEq(aUSDC.scaledBalanceOf(umbrella), 0);
+    }
 }

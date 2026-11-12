@@ -252,11 +252,12 @@ contract Pool is IPool, ReentrancyGuard {
 
     function coverDeficit(address asset, uint256 scaledShares) external nonReentrant returns (uint256 covered) {
         require(msg.sender == deficitBackstop, OnlyDeficitBackstop(msg.sender));
+        require(asset != address(0), ZeroAddress());
         require(scaledShares > 0, ZeroAmount());
 
         DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-        require(!reserve.configuration.paused, ReservePaused(asset));
 
+        // Coverage remains possible when reserve is paused.
         _accrueReserve(asset);
 
         uint256 deficit = reserve.state.deficit;
@@ -264,23 +265,24 @@ contract Pool is IPool, ReentrancyGuard {
 
         ScaledSupplyToken supplyToken = ScaledSupplyToken(reserve.supplyToken);
 
-        uint256 scaledSupplyBefore = supplyToken.scaledTotalSupply();
         uint256 index = reserve.state.liquidityIndex;
 
-        uint256 claimsBefore = Math.mulDiv(scaledSupplyBefore, index, 1e18, Math.Rounding.Floor);
+        uint256 scaledSupplyBefore = supplyToken.scaledTotalSupply();
 
+        uint256 claimsBefore = Math.mulDiv(scaledSupplyBefore, index, DecimalMath.WAD, Math.Rounding.Floor);
+
+        // Burns only the caller's own scaled aUSDC.
         supplyToken.burnScaled(msg.sender, scaledShares);
 
-        uint256 claimsAfter = Math.mulDiv(supplyToken.scaledTotalSupply(), index, 1e18, Math.Rounding.Floor);
+        uint256 claimsAfter = Math.mulDiv(supplyToken.scaledTotalSupply(), index, DecimalMath.WAD, Math.Rounding.Floor);
 
         covered = claimsBefore - claimsAfter;
 
         require(covered > 0, CoverageTooSmall());
+
         require(covered <= deficit, CoverageExceedsDeficit(covered, deficit));
 
         reserve.state.deficit = deficit - covered;
-
-        _updateRates(asset);
 
         emit DeficitCovered(asset, msg.sender, covered, scaledShares);
     }
