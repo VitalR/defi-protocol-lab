@@ -58,7 +58,7 @@ contract StakeToken is ERC4626, ReentrancyGuard {
     }
 
     function slash(uint256 assets) external nonReentrant onlyUmbrellaCore returns (uint256) {
-        uint256 maximum = _accountedAssets > MIN_ASSETS_REMAINING ? _accountedAssets - MIN_ASSETS_REMAINING : 0;
+        uint256 maximum = maxSlashableAssets();
 
         if (assets == 0 || assets > maximum) {
             revert SlashExceedsLimit(assets, maximum);
@@ -143,6 +143,12 @@ contract StakeToken is ERC4626, ReentrancyGuard {
 
     function maxWithdraw(address owner) public view override returns (uint256) {
         return previewRedeem(maxRedeem(owner));
+    }
+
+    function maxSlashableAssets() public view returns (uint256) {
+        uint256 assets = totalAssets();
+
+        return assets > MIN_ASSETS_REMAINING ? assets - MIN_ASSETS_REMAINING : 0;
     }
 
     function totalAssets() public view override returns (uint256) {

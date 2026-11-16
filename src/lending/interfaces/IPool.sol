@@ -43,6 +43,10 @@ interface IPool {
         bool receiveSupplyToken
     ) external returns (uint256 debtRepaid, uint256 collateralSeized);
 
+    function coverDeficit(address asset, uint256 scaledShares) external returns (uint256 covered);
+
+    function deficitBackstop() external view returns (address);
+
     function setUserUseReserveAsCollateral(address asset, bool enabled) external;
 
     function isUsingAsCollateral(address user, address asset) external view returns (bool);
