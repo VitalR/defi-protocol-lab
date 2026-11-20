@@ -576,4 +576,227 @@ contract RewardsControllerTest is Test {
 
         rwdController.claimRewards(address(0));
     }
+
+    // ===================================
+    // stake → earn → slash → earn → claim
+
+    // Day 0:
+    //     Alice stakes 1,000 stataUSDC
+    //     Emission starts: 1 RWD/sec
+
+    // Day 10:
+    //     Alice earned 864,000 RWD
+    //     StakeToken slashed by 400 stataUSDC
+
+    //     Stake backing: 1,000 → 600
+    //     Shares:        1,000 → 1,000
+
+    // Day 20:
+    //     Alice earned 1,728,000 RWD
+    //     Her share value is lower, but rewards continue
+
+    //     Alice claims all accrued rewards
+
+    // ==================================
+    // Before:
+    //     assets      = 1,000 stataUSDC
+    //     shares      = 1,000 stkUSDC
+    //     rewardRate  = 1 RWD/sec
+
+    // After:
+    //     assets      =   600 stataUSDC
+    //     shares      = 1,000 stkUSDC
+    //     rewardRate  = 1 RWD/sec
+    function test_rewards_slashPreservesAccruedAndFutureRewards() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 30 days;
+        _fundRewards(duration * 1e18, duration);
+
+        skip(10 days);
+
+        uint256 earnedBefore = rwdController.earned(alice);
+        uint256 sharesBefore = stkUSDC.balanceOf(alice);
+        uint256 supplyBefore = stkUSDC.totalSupply();
+        uint256 assetsBefore = stkUSDC.totalAssets();
+        uint256 claimBefore = stkUSDC.previewRedeem(sharesBefore);
+
+        assertEq(earnedBefore, 10 days * 1e18);
+
+        // Simulate an authorized slash from UmbrellaCore.
+        vm.prank(address(umbrella));
+        stkUSDC.slash(400e6);
+
+        // Capital is slashed, not staking shares.
+        assertEq(stkUSDC.totalAssets(), assetsBefore - 400e6);
+        assertEq(stkUSDC.totalSupply(), supplyBefore);
+        assertEq(stkUSDC.balanceOf(alice), sharesBefore);
+
+        // Staker bears the loss in share value.
+        assertLt(stkUSDC.previewRedeem(sharesBefore), claimBefore);
+
+        // Previously earned incentives remain intact.
+        assertEq(rwdController.earned(alice), earnedBefore);
+
+        skip(10 days);
+
+        uint256 expected = 20 days * 1e18;
+
+        // Future incentives continue despite the slash.
+        assertEq(rwdController.earned(alice), expected);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expected);
+        assertEq(rwdt.balanceOf(alice), expected);
+        assertEq(rwdController.earned(alice), 0);
+    }
+
+    // Full E2E: bad debt coverage with active rewards
+
+    // Dave stakes 1,000 stataUSDC
+    //             │
+    //             ▼
+    // RewardsController distributes RWD
+    //             │
+    //             ▼
+    // Alice borrows 1,000 USDC
+    //             │
+    //             ▼
+    // WETH price crashes
+    //             │
+    //             ▼
+    // Liquidation creates 600 USDC deficit
+    //             │
+    //             ▼
+    // 10 days pass
+    //             │
+    //             ▼
+    // Dave has accrued 864,000 RWD
+    //             │
+    //             ▼
+    // UmbrellaCore.coverDeficit(500e6)
+    //             │
+    //             ├── StakeToken backing: 1,000 → 500
+    //             ├── stkUSDC shares: unchanged
+    //             ├── Pool deficit: 600 → 100
+    //             └── Earned RWD: unchanged
+    //             │
+    //             ▼
+    // 10 more days pass
+    //             │
+    //             ▼
+    // Dave claims 1,728,000 RWD
+
+    function _recognizeUsdcDeficit() internal {
+        weth.mint(alice, 1 ether);
+
+        vm.startPrank(alice);
+        weth.approve(address(pool), 1 ether);
+        pool.supply(address(weth), 1 ether, alice);
+        pool.setUserUseReserveAsCollateral(address(weth), true);
+        vm.stopPrank();
+
+        usdc.mint(bob, 2000e6);
+
+        vm.startPrank(bob);
+        usdc.approve(address(pool), 2000e6);
+        pool.supply(address(usdc), 2000e6, bob);
+        vm.stopPrank();
+
+        vm.prank(alice);
+        pool.borrow(address(usdc), 1000e6, alice);
+
+        wethFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 2, answer: 420e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 2
+            })
+        );
+
+        usdc.mint(charlie, 400e6);
+
+        vm.startPrank(charlie);
+        usdc.approve(address(pool), 400e6);
+
+        pool.liquidationCall(address(weth), address(usdc), alice, type(uint256).max, false);
+
+        vm.stopPrank();
+
+        assertEq(pool.getReserveData(address(usdc)).state.deficit, 600e6);
+    }
+
+    function test_rewards_umbrellaCoverage_preservesRewardAccounting() public {
+        // Initialize complete integration.
+        _initializeStakeToken();
+        _setDeficitBackstop();
+        _initializeRewards();
+
+        _stake(dave, 1000e6);
+
+        uint256 duration = 30 days;
+        uint256 rate = 1e18;
+
+        _fundRewards(duration * rate, duration);
+
+        // Borrow → liquidation → bad debt recognition.
+        _recognizeUsdcDeficit();
+
+        skip(10 days);
+
+        uint256 earnedBefore = rwdController.earned(dave);
+        uint256 sharesBefore = stkUSDC.balanceOf(dave);
+        uint256 stakeAssetsBefore = stkUSDC.totalAssets();
+
+        uint256 deficitBefore = pool.getReserveData(address(usdc)).state.deficit;
+
+        uint256 cashBefore = pool.availableLiquidity(address(usdc));
+
+        uint256 bobClaimsBefore = aUSDC.balanceOf(bob);
+
+        assertEq(earnedBefore, 10 days * rate);
+
+        // Execute real coverage through UmbrellaCore.
+        uint256 slashAmount = 500e6;
+
+        uint256 quotedCoverage = umbrella.previewCoverage(slashAmount);
+
+        uint256 covered = umbrella.coverDeficit(slashAmount);
+
+        assertEq(covered, quotedCoverage);
+        assertEq(covered, 500e6);
+
+        // Pool accounting.
+        assertEq(pool.getReserveData(address(usdc)).state.deficit, deficitBefore - covered);
+
+        assertEq(pool.availableLiquidity(address(usdc)), cashBefore);
+        assertEq(aUSDC.balanceOf(bob), bobClaimsBefore);
+
+        // Stake accounting.
+        assertEq(stkUSDC.totalAssets(), stakeAssetsBefore - slashAmount);
+
+        assertEq(stkUSDC.balanceOf(dave), sharesBefore);
+
+        // Reward accounting is independent of slashing.
+        assertEq(rwdController.earned(dave), earnedBefore);
+
+        // No intermediate assets remain in UmbrellaCore.
+        assertEq(aUSDC.scaledBalanceOf(address(umbrella)), 0);
+        assertEq(stataUSDC.balanceOf(address(umbrella)), 0);
+
+        skip(10 days);
+
+        uint256 expectedRewards = 20 days * rate;
+
+        assertEq(rwdController.earned(dave), expectedRewards);
+
+        // Claim after the actual deficit coverage.
+        vm.prank(dave);
+        uint256 claimed = rwdController.claimRewards(dave);
+
+        assertEq(claimed, expectedRewards);
+        assertEq(rwdt.balanceOf(dave), expectedRewards);
+        assertEq(rwdController.earned(dave), 0);
+    }
 }
