@@ -90,7 +90,7 @@ contract UmbrellaCoreTest is Test {
 
         umbrella = new UmbrellaCore(admin, provider, usdc, stataUSDC);
 
-        stkUSDC = new StakeToken(stataUSDC, address(umbrella), 100e6);
+        stkUSDC = new StakeToken(stataUSDC, address(umbrella), 100e6, provider);
     }
 
     function _initializeStakeToken() internal {

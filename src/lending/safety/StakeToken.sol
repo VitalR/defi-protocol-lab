@@ -7,26 +7,33 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
-import { StaticAToken } from "src/lending/safety/StaticAToken.sol";
-import { TokenTransfer } from "src/common/token/TokenTransfer.sol";
-import { DataTypes } from "src/lending/libraries/DataTypes.sol";
+import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvider.sol";
+import { IRewardsController } from "src/lending/interfaces/IRewardsController.sol";
 
 contract StakeToken is ERC4626, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     error ZeroAddress();
+    error InvalidDependency();
     error ZeroStake();
     error CooldownNotActive();
     error InsufficientCooldownShares();
     error OnlyUmbrellaCore();
+    error OnlyConfigurator();
     error SlashExceedsLimit(uint256 requested, uint256 maximum);
+    error RewardsControllerAlreadyInitialized();
 
     event CooldownActivated(address indexed user, uint256 shares, uint40 end);
     event Slashed(uint256 assets, uint256 remainingAssets);
+    event RewardsControllerInitialized(address indexed controller);
+
+    IPoolAddressProvider public immutable ADDRESSES_PROVIDER;
 
     address public immutable UMBRELLA_CORE;
 
     uint256 public immutable MIN_ASSETS_REMAINING;
+
+    IRewardsController public REWARDS_CONTROLLER;
 
     uint256 private _accountedAssets;
 
@@ -47,14 +54,48 @@ contract StakeToken is ERC4626, ReentrancyGuard {
         _;
     }
 
-    constructor(IERC20 underlying, address umbrella, uint256 minAssets)
+    modifier onlyConfigurator() {
+        require(msg.sender == address(ADDRESSES_PROVIDER.getPoolConfigurator()), OnlyConfigurator());
+        _;
+    }
+
+    constructor(IERC20 underlying, address umbrella, uint256 minAssets, IPoolAddressProvider provider)
         ERC20("Stake USDC", "stkUSDC")
         ERC4626(underlying)
     {
-        require(address(underlying) != address(0) && address(umbrella) != address(0), ZeroAddress());
+        require(
+            address(underlying) != address(0) && address(umbrella) != address(0) && address(provider) != address(0),
+            ZeroAddress()
+        );
 
+        if (
+            address(underlying).code.length == 0 || address(umbrella).code.length == 0
+                || address(provider).code.length == 0
+        ) revert InvalidDependency();
+
+        ADDRESSES_PROVIDER = provider;
         UMBRELLA_CORE = umbrella;
         MIN_ASSETS_REMAINING = minAssets; // 100e6; could be zero.
+    }
+
+    function initializeRewardsController(address controller) external onlyConfigurator {
+        if (address(REWARDS_CONTROLLER) != address(0)) {
+            revert RewardsControllerAlreadyInitialized();
+        }
+
+        if (controller == address(0)) revert ZeroAddress();
+
+        if (controller.code.length == 0) {
+            revert InvalidDependency();
+        }
+
+        if (address(IRewardsController(controller).STAKE_TOKEN()) != address(this)) {
+            revert InvalidDependency();
+        }
+
+        REWARDS_CONTROLLER = IRewardsController(controller);
+
+        emit RewardsControllerInitialized(controller);
     }
 
     function slash(uint256 assets) external nonReentrant onlyUmbrellaCore returns (uint256) {
@@ -102,8 +143,23 @@ contract StakeToken is ERC4626, ReentrancyGuard {
     }
 
     function _update(address from, address to, uint256 value) internal override {
+        address controller = address(REWARDS_CONTROLLER);
+
+        if (controller != address(0) && value > 0) {
+            uint256 supplyBefore = totalSupply();
+
+            if (from != address(0)) {
+                IRewardsController(controller).handleAction(from, balanceOf(from), supplyBefore);
+            }
+
+            if (to != address(0) && to != from) {
+                IRewardsController(controller).handleAction(to, balanceOf(to), supplyBefore);
+            }
+        }
+
         super._update(from, to, value);
 
+        // Existing cooldown accounting remains unchanged.
         if (from != address(0) && from != to) {
             Cooldown storage cd = _cooldowns[from];
 

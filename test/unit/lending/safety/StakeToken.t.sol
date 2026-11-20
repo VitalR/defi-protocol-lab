@@ -60,6 +60,8 @@ contract StakeTokenTest is Test {
         weth = new MockWETH();
         usdc = new MockUSDC();
         wbtc = new MockWBTC();
+
+        vm.etch(umbrella, hex"00"); // EVM opcode STOP => umbrella.code.length > 0
     }
 
     function _deployUsdcOracleAdapter() internal returns (PushOracleAdapter) {
@@ -205,7 +207,7 @@ contract StakeTokenTest is Test {
     }
 
     function _setupStakeToken() internal {
-        stkUSDC = new StakeToken(stataUSDC, umbrella, 100e6);
+        stkUSDC = new StakeToken(stataUSDC, umbrella, 100e6, provider);
     }
 
     function test_stake_mintsShares() public {

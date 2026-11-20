@@ -4,6 +4,7 @@ pragma solidity ^0.8.35;
 import { Ownable2Step, Ownable } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvider.sol";
 import { IPool } from "src/lending/interfaces/IPool.sol";
+import { IStakeToken } from "src/lending/interfaces/IStakeToken.sol";
 
 contract PoolConfigurator is Ownable2Step {
     error ZeroAddress();
@@ -80,5 +81,11 @@ contract PoolConfigurator is Ownable2Step {
         require(pool != address(0), PoolNotConfigured());
 
         IPool(pool).setDeficitBackstop(backstop);
+    }
+
+    function configureStakeRewards(address stakeToken, address controller) external onlyOwner {
+        require(stakeToken != address(0) && controller != address(0), ZeroAddress());
+
+        IStakeToken(stakeToken).initializeRewardsController(controller);
     }
 }

@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.35;
+
+import { Test } from "@forge-std/Test.sol";
+import { IERC20Metadata } from "@openzeppelin/contracts/interfaces/IERC20Metadata.sol";
+import { ERC4626 } from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+import { IERC20Errors } from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+
+import { Pool } from "src/lending/Pool.sol";
+import { PoolAddressProvider } from "src/lending/PoolAddressProvider.sol";
+import { PoolConfigurator } from "src/lending/PoolConfigurator.sol";
+import { ScaledSupplyToken } from "src/lending/tokens/ScaledSupplyToken.sol";
+import { ScaledDebtToken } from "src/lending/tokens/ScaledDebtToken.sol";
+import { StaticAToken } from "src/lending/safety/StaticAToken.sol";
+import { StakeToken } from "src/lending/safety/StakeToken.sol";
+import { UmbrellaCore } from "src/lending/safety/UmbrellaCore.sol";
+import { RewardsController } from "src/lending/safety/RewardsController.sol";
+import { DataTypes } from "src/lending/libraries/DataTypes.sol";
+import { LiquidationMath } from "src/lending/libraries/LiquidationMath.sol";
+import { DecimalMath, Math } from "src/common/math/DecimalMath.sol";
+import { MockRWD } from "test/mocks/MockRWD.sol";
+import { MockWETH } from "test/mocks/MockWETH.sol";
+import { MockUSDC } from "test/mocks/MockUSDC.sol";
+import { MockWBTC } from "test/mocks/MockWBTC.sol";
+import { MockERC20Decimals } from "test/mocks/MockERC20Decimals.sol";
+import { MockFeeOnTransferERC20 } from "test/mocks/MockFeeOnTransferERC20.sol";
+import { PoolHarness } from "test/helpers/PoolHarness.sol";
+
+import { AssetOracleRouter } from "src/lending/oracles/AssetOracleRouter.sol";
+import { PushOracleAdapter } from "src/lending/oracles/adapters/PushOracleAdapter.sol";
+import { IPriceOracle } from "src/lending/oracles/interfaces/IPriceOracle.sol";
+import { MockAggregatorV3 } from "test/mocks/MockAggregatorV3.sol";
+
+contract RewardsControllerTest is Test {
+    PoolHarness pool;
+    PoolAddressProvider provider;
+    PoolConfigurator configurator;
+
+    ScaledSupplyToken aUSDC;
+    StaticAToken stataUSDC;
+    StakeToken stkUSDC;
+    UmbrellaCore umbrella;
+    RewardsController rwdController;
+
+    AssetOracleRouter router;
+    MockAggregatorV3 wethFeed;
+    MockAggregatorV3 wbtcFeed;
+    MockAggregatorV3 usdcFeed;
+
+    MockWETH weth;
+    MockUSDC usdc;
+    MockWBTC wbtc;
+    MockRWD rwdt;
+
+    address admin = address(0x1000);
+    address alice = address(0x1001);
+    address bob = address(0x1002);
+    address charlie = address(0x1003);
+    address dave = address(0x1004);
+    address eve = address(0x1005);
+
+    event RewardScheduleStarted(uint256 fundedAmount, uint256 rewardRate, uint256 periodFinish);
+
+    function setUp() public {
+        provider = new PoolAddressProvider(admin);
+        configurator = new PoolConfigurator(admin, address(provider));
+        pool = new PoolHarness(address(provider));
+
+        router = new AssetOracleRouter(admin);
+        weth = new MockWETH();
+        wbtc = new MockWBTC();
+        usdc = new MockUSDC();
+
+        _registerMarketContracts();
+        _setupWethReserve();
+        _setupUsdcReserve();
+
+        aUSDC = ScaledSupplyToken(pool.getReserveData(address(usdc)).supplyToken);
+        stataUSDC = new StaticAToken(usdc, pool, aUSDC);
+
+        umbrella = new UmbrellaCore(admin, provider, usdc, stataUSDC);
+
+        stkUSDC = new StakeToken(stataUSDC, address(umbrella), 100e6, provider);
+
+        rwdt = new MockRWD();
+
+        rwdController = new RewardsController(admin, rwdt, stkUSDC);
+    }
+
+    function _initializeStakeToken() internal {
+        vm.prank(admin);
+        umbrella.initializeStakeToken(stkUSDC);
+    }
+
+    function _setDeficitBackstop() internal {
+        vm.prank(address(configurator));
+        pool.setDeficitBackstop(address(umbrella));
+    }
+
+    function _deployUsdcOracleAdapter() internal returns (PushOracleAdapter) {
+        usdcFeed = new MockAggregatorV3(1, 8, "MockAggregatorV3::USDC/USD");
+
+        usdcFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 1, answer: 1e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 1
+            })
+        );
+
+        return new PushOracleAdapter(address(usdcFeed), bytes32("USDC"), bytes32("USD"), 1 hours);
+    }
+
+    function _configureUsdcOracle() internal {
+        PushOracleAdapter usdcAdapter = _deployUsdcOracleAdapter();
+
+        vm.prank(admin);
+        router.setOracleConfig(address(usdc), IPriceOracle(address(usdcAdapter)), bytes32("USDC"), 6);
+    }
+
+    function _deployWbtcOracleAdapter() internal returns (PushOracleAdapter) {
+        wbtcFeed = new MockAggregatorV3(1, 8, "MockAggregatorV3::WBTC/USD");
+
+        wbtcFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 1, answer: 50_000e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 1
+            })
+        );
+
+        return new PushOracleAdapter(address(wbtcFeed), bytes32("WBTC"), bytes32("USD"), 1 hours);
+    }
+
+    function _configureWbtcOracle() internal {
+        PushOracleAdapter wbtcAdapter = _deployWbtcOracleAdapter();
+
+        vm.prank(admin);
+        router.setOracleConfig(address(wbtc), IPriceOracle(address(wbtcAdapter)), bytes32("WBTC"), 8);
+    }
+
+    function _deployWethOracleAdapter() internal returns (PushOracleAdapter) {
+        wethFeed = new MockAggregatorV3(1, 8, "MockAggregatorV3::ETH/USD");
+
+        wethFeed.setLatestRoundData(
+            MockAggregatorV3.PriceData({
+                roundId: 1, answer: 2000e8, startedAt: block.timestamp, updatedAt: block.timestamp, answeredInRound: 1
+            })
+        );
+
+        return new PushOracleAdapter(address(wethFeed), bytes32("ETH"), bytes32("USD"), 1 hours);
+    }
+
+    function _configureWethOracle() internal {
+        PushOracleAdapter wethAdapter = _deployWethOracleAdapter();
+
+        vm.prank(admin);
+        router.setOracleConfig(address(weth), IPriceOracle(address(wethAdapter)), bytes32("ETH"), 18);
+    }
+
+    function _registerMarketContracts() internal {
+        vm.startPrank(admin);
+        provider.setPool(address(pool));
+        provider.setPoolConfigurator(address(configurator));
+        provider.setPriceOracle(address(router));
+        vm.stopPrank();
+    }
+
+    function _initializeWethReserve() internal {
+        vm.startPrank(admin);
+        configurator.initReserve(address(weth));
+        configurator.configureReserve(address(weth), 0.75e18, 0.8e18, 1.05e18, false);
+        vm.stopPrank();
+    }
+
+    function _initializeWbtcReserve() internal {
+        vm.startPrank(admin);
+        configurator.initReserve(address(wbtc));
+        configurator.configureReserve(address(wbtc), 0.7e18, 0.75e18, 1.05e18, true);
+        vm.stopPrank();
+    }
+
+    function _initializeUsdcReserve() internal {
+        vm.startPrank(admin);
+        configurator.initReserve(address(usdc));
+        configurator.configureReserve(address(usdc), 0, 0, 0, true);
+        vm.stopPrank();
+    }
+
+    function _setupWethReserve() internal {
+        _configureWethOracle();
+        _initializeWethReserve();
+    }
+
+    function _setupWbtcReserve() internal {
+        _configureWbtcOracle();
+        _initializeWbtcReserve();
+    }
+
+    function _setupUsdcReserve() internal {
+        _configureUsdcOracle();
+        _initializeUsdcReserve();
+    }
+
+    function _setupUsdcLoan() internal {
+        _registerMarketContracts();
+        _setupWethReserve();
+        _setupUsdcReserve();
+
+        weth.mint(alice, 1 ether);
+
+        vm.startPrank(alice);
+        weth.approve(address(pool), 1 ether);
+        pool.supply(address(weth), 1 ether, alice);
+        pool.setUserUseReserveAsCollateral(address(weth), true);
+        vm.stopPrank();
+
+        usdc.mint(bob, 2000e6);
+
+        vm.startPrank(bob);
+        usdc.approve(address(pool), 2000e6);
+        pool.supply(address(usdc), 2000e6, bob);
+        vm.stopPrank();
+
+        vm.prank(alice);
+        pool.borrow(address(usdc), 1000e6, alice);
+    }
+
+    function _setupStaticAToken() internal {
+        aUSDC = ScaledSupplyToken(pool.getReserveData(address(usdc)).supplyToken);
+        stataUSDC = new StaticAToken(usdc, pool, aUSDC);
+    }
+
+    function _setupFundedStaticPosition() internal {
+        usdc.mint(bob, 1000e6);
+        vm.startPrank(bob);
+        usdc.approve(address(stataUSDC), 1000e6);
+        stataUSDC.deposit(1000e6, bob);
+        vm.stopPrank();
+    }
+
+    function _setupDepositInStakeToken() public {
+        _setupFundedStaticPosition();
+        vm.startPrank(bob);
+        stataUSDC.approve(address(stkUSDC), 1000e6);
+        stkUSDC.deposit(1000e6, bob);
+        vm.stopPrank();
+    }
+
+    function _initializeRewards() internal {
+        vm.prank(admin);
+        configurator.configureStakeRewards(address(stkUSDC), address(rwdController));
+
+        assertEq(address(stkUSDC.REWARDS_CONTROLLER()), address(rwdController));
+    }
+
+    function _fundRewards(uint256 amount, uint256 duration) internal {
+        rwdt.mint(admin, amount);
+
+        vm.startPrank(admin);
+        rwdt.approve(address(rwdController), amount);
+        rwdController.notifyRewardAmount(amount, duration);
+        vm.stopPrank();
+    }
+
+    function _stake(address user, uint256 amount) internal {
+        usdc.mint(user, amount);
+
+        vm.startPrank(user);
+        usdc.approve(address(stataUSDC), amount);
+        stataUSDC.deposit(amount, user);
+
+        stataUSDC.approve(address(stkUSDC), amount);
+        stkUSDC.deposit(amount, user);
+        vm.stopPrank();
+    }
+
+    function test_notifyRewardAmount_startsFundedSchedule() public {
+        assertEq(rwdController.rewardRate(), 0);
+        assertEq(rwdController.lastUpdateTime(), 0);
+        assertEq(rwdController.periodFinish(), 0);
+
+        assertEq(rwdt.balanceOf(address(rwdController)), 0);
+
+        uint256 amount = 1000e18;
+        uint256 duration = 100 days;
+        uint256 periodFinish = block.timestamp + 100 days;
+        uint256 rate = amount / duration;
+
+        rwdt.mint(admin, amount);
+
+        vm.startPrank(admin);
+        rwdt.approve(address(rwdController), amount);
+        vm.expectEmit(false, false, false, true);
+        emit RewardScheduleStarted(amount, rate, periodFinish);
+        rwdController.notifyRewardAmount(amount, duration);
+        vm.stopPrank();
+
+        assertEq(rwdt.balanceOf(address(rwdController)), amount);
+
+        assertEq(rwdController.rewardRate(), rate);
+        assertEq(rwdController.lastUpdateTime(), block.timestamp);
+        assertEq(rwdController.periodFinish(), periodFinish);
+    }
+
+    function test_notifyRewardAmount_revertsWithoutFunding() public {
+        assertEq(rwdController.rewardRate(), 0);
+        assertEq(rwdController.lastUpdateTime(), 0);
+        assertEq(rwdController.periodFinish(), 0);
+
+        assertEq(rwdt.balanceOf(address(rwdController)), 0);
+
+        uint256 amount = 1000e18;
+        uint256 duration = 100 days;
+
+        rwdt.mint(admin, amount);
+
+        vm.startPrank(admin);
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, address(rwdController), 0, amount)
+        );
+        rwdController.notifyRewardAmount(amount, duration);
+        vm.stopPrank();
+
+        assertEq(rwdt.balanceOf(address(rwdController)), 0);
+    }
+
+    // Fund RWD → Stake stataUSDC → Accrue RWD → Transfer / Cooldown / Withdraw → Claim RWD
+
+    // Day 0:
+    //     Alice stakes 600 stataUSDC
+    //     Bob stakes 400 stataUSDC
+
+    //     Reward schedule starts:
+    //     100 RWD over 10 days
+
+    // Day 10:
+    //     Alice earns 60 RWD
+    //     Bob earns 40 RWD
+    function test_rewards_accrueProRata() public {
+        _initializeRewards();
+
+        _stake(alice, 600e6);
+        _stake(bob, 400e6);
+
+        uint256 duration = 10 days;
+        uint256 amount = duration * 10e18;
+
+        _fundRewards(amount, duration);
+
+        skip(duration);
+
+        uint256 aliceEarned = rwdController.earned(alice);
+        uint256 bobEarned = rwdController.earned(bob);
+
+        assertEq(aliceEarned, amount * 60 / 100);
+        assertEq(bobEarned, amount * 40 / 100);
+
+        assertEq(aliceEarned + bobEarned, amount);
+    }
+
+    // Day 0:
+    //     Alice stakes 1,000
+    //     Reward schedule starts
+
+    // Day 5:
+    //     Bob stakes 1,000
+
+    // Day 10:
+    //     Alice earned 75% of total emission
+    //     Bob earned 25%
+    function test_rewards_lateDepositorCannotCapturePast() public {
+        _initializeRewards();
+
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        uint256 amount = duration * 10e18;
+
+        _fundRewards(amount, duration);
+
+        skip(5 days);
+
+        _stake(bob, 1000e6);
+
+        assertEq(rwdController.earned(bob), 0);
+
+        skip(5 days);
+
+        assertEq(rwdController.earned(alice), amount * 75 / 100);
+
+        assertEq(rwdController.earned(bob), amount * 25 / 100);
+    }
+
+    function test_rewards_stopAfterPeriodFinish() public {
+        _initializeRewards();
+
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        uint256 amount = duration * 10e18;
+
+        _fundRewards(amount, duration);
+
+        skip(duration);
+
+        uint256 earnedAtFinish = rwdController.earned(alice);
+
+        assertEq(earnedAtFinish, amount);
+
+        skip(30 days);
+
+        assertEq(rwdController.earned(alice), earnedAtFinish);
+
+        assertEq(rwdController.lastTimeRewardApplicable(), rwdController.periodFinish());
+    }
+
+    function test_rewards_claimCannotDoubleSpend() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        _fundRewards(duration * 1e18, duration);
+
+        skip(duration);
+
+        uint256 expected = duration * 1e18;
+
+        assertEq(rwdController.earned(alice), expected);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expected);
+        assertEq(rwdt.balanceOf(alice), expected);
+        assertEq(rwdController.earned(alice), 0);
+        assertEq(rwdController.accruedRewards(alice), 0);
+
+        vm.prank(alice);
+        uint256 secondClaim = rwdController.claimRewards(alice);
+
+        assertEq(secondClaim, 0);
+        assertEq(rwdt.balanceOf(alice), expected);
+        assertEq(rwdController.earned(alice), 0);
+    }
+
+    function test_rewards_transferSettlesHistoricalRewards() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 20 days;
+        _fundRewards(duration * 1e18, duration);
+
+        skip(10 days);
+
+        uint256 aliceBefore = rwdController.earned(alice);
+
+        assertEq(aliceBefore, 10 days * 1e18);
+        assertEq(rwdController.earned(bob), 0);
+
+        vm.prank(alice);
+        stkUSDC.transfer(bob, 400e6);
+
+        assertEq(stkUSDC.balanceOf(alice), 600e6);
+        assertEq(stkUSDC.balanceOf(bob), 400e6);
+
+        // Alice retains the rewards accrued before transfer.
+        assertEq(rwdController.accruedRewards(alice), aliceBefore);
+
+        // Bob receives no historical rewards.
+        assertEq(rwdController.earned(bob), 0);
+
+        skip(10 days);
+
+        uint256 aliceExpected = 16 days * 1e18;
+        uint256 bobExpected = 4 days * 1e18;
+
+        assertEq(rwdController.earned(alice), aliceExpected);
+        assertEq(rwdController.earned(bob), bobExpected);
+
+        vm.prank(alice);
+        rwdController.claimRewards(alice);
+
+        vm.prank(bob);
+        rwdController.claimRewards(bob);
+
+        assertEq(rwdt.balanceOf(alice), aliceExpected);
+        assertEq(rwdt.balanceOf(bob), bobExpected);
+
+        assertEq(rwdt.balanceOf(alice) + rwdt.balanceOf(bob), duration * 1e18);
+    }
+
+    function test_rewards_cooldownContinuesAccrual() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 30 days;
+        _fundRewards(duration * 1e18, duration);
+
+        vm.prank(alice);
+        stkUSDC.cooldown();
+
+        skip(10 days);
+
+        assertEq(rwdController.earned(alice), 10 days * 1e18);
+        assertEq(stkUSDC.maxRedeem(alice), 0);
+
+        skip(10 days);
+
+        // Cooldown completed; unstake window is now active.
+        assertEq(stkUSDC.maxRedeem(alice), 1000e6);
+
+        // Rewards continued throughout the cooldown.
+        assertEq(rwdController.earned(alice), 20 days * 1e18);
+
+        // Capital is still staked and remains slashable.
+        assertEq(stkUSDC.balanceOf(alice), 1000e6);
+        assertEq(stkUSDC.totalAssets(), 1000e6);
+    }
+
+    function test_rewards_withdrawPreservesAccrued() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 30 days;
+        _fundRewards(duration * 1e18, duration);
+
+        vm.prank(alice);
+        stkUSDC.cooldown();
+
+        skip(20 days);
+
+        uint256 expected = 20 days * 1e18;
+
+        assertEq(rwdController.earned(alice), expected);
+
+        vm.prank(alice);
+        stkUSDC.redeem(1000e6, alice, alice);
+
+        assertEq(stkUSDC.balanceOf(alice), 0);
+        assertEq(stkUSDC.totalSupply(), 0);
+
+        // Burn hook saved historical rewards.
+        assertEq(rwdController.accruedRewards(alice), expected);
+        assertEq(rwdController.earned(alice), expected);
+
+        skip(5 days);
+
+        // No further rewards after complete withdrawal.
+        assertEq(rwdController.earned(alice), expected);
+
+        // Rewards are claimable even with zero stkUSDC balance.
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expected);
+        assertEq(rwdt.balanceOf(alice), expected);
+        assertEq(rwdController.earned(alice), 0);
+    }
+
+    function test_rewards_cannotClaimOthersRewards() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        _fundRewards(duration * 1e18, duration);
+
+        skip(duration);
+
+        // Bob cannot withdraw Alice's entitlement.
+        vm.prank(bob);
+        assertEq(rwdController.claimRewards(bob), 0);
+
+        assertEq(rwdt.balanceOf(bob), 0);
+        assertEq(rwdController.earned(alice), duration * 1e18);
+    }
+
+    function test_rewards_claimRejectsZeroReceiver() public {
+        vm.expectRevert(RewardsController.InvalidReceiver.selector);
+
+        rwdController.claimRewards(address(0));
+    }
+}
