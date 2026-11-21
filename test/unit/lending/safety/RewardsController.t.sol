@@ -799,4 +799,174 @@ contract RewardsControllerTest is Test {
         assertEq(rwdt.balanceOf(dave), expectedRewards);
         assertEq(rwdController.earned(dave), 0);
     }
+
+    // ==============================
+    // Funding vs accrued liabilities
+
+    // RewardsController receives 1,000 RWD
+    //                 │
+    //                 ▼
+    //             FUNDED BUDGET
+    //                 │
+    //         ┌───────┴────────┐
+    //         ▼                ▼
+    //     Already accrued    Future scheduled
+    //     but not claimed    reward emission
+    //         │                │
+    //         ▼                ▼
+    //     Claimable RWD     Not earned yet
+
+    // ==============================
+    // Day 0:
+    //     Alice stakes 1,000 stkUSDC
+    //     Schedule #1: 1 RWD/sec for 10 days
+
+    // Day 10:
+    //     Schedule #1 finished
+    //     Alice earned 864,000 RWD
+    //     Alice does NOT claim
+
+    //     Schedule #2: 1 RWD/sec for 10 more days
+
+    // Day 20:
+    //     Alice earned 1,728,000 RWD total
+    //     Alice claims successfully
+    function test_rewards_sequentialSchedulesPreserveAccrued() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        uint256 rate = 1e18;
+        uint256 budget = duration * rate;
+
+        // Schedule #1.
+        _fundRewards(budget, duration);
+
+        skip(duration);
+
+        uint256 earnedFirst = rwdController.earned(alice);
+        assertEq(earnedFirst, budget);
+
+        // Schedule #2 starts after the first has finished.
+        _fundRewards(budget, duration);
+
+        // Previous rewards must remain claimable.
+        assertEq(rwdController.earned(alice), earnedFirst);
+
+        skip(duration);
+
+        assertEq(rwdController.earned(alice), budget * 2);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, budget * 2);
+        assertEq(rwdt.balanceOf(alice), budget * 2);
+        assertEq(rwdController.earned(alice), 0);
+        assertEq(rwdt.balanceOf(address(rwdController)), 0);
+    }
+
+    function test_rewards_zeroSupplyDoesNotAllocatePast() public {
+        _initializeRewards();
+
+        uint256 duration = 20 days;
+        uint256 rate = 1e18;
+        uint256 budget = duration * rate;
+
+        _fundRewards(budget, duration);
+
+        // Nobody provides safety capital for 10 days.
+        skip(10 days);
+
+        assertEq(stkUSDC.totalSupply(), 0);
+        assertEq(rwdController.rewardPerToken(), 0);
+
+        // Alice is the first staker.
+        _stake(alice, 1000e6);
+
+        assertEq(rwdController.earned(alice), 0);
+
+        skip(10 days);
+
+        // Only the second half of the schedule belongs to Alice.
+        assertEq(rwdController.earned(alice), 10 days * rate);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, budget / 2);
+
+        // Undistributed funding remains in the controller.
+        assertEq(rwdt.balanceOf(address(rwdController)), budget / 2);
+    }
+
+    function test_rewards_roundingRemainderIsNotClaimable() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 100;
+        uint256 expectedEmission = duration * 1e18;
+        uint256 remainder = 7;
+        uint256 funding = expectedEmission + remainder;
+
+        _fundRewards(funding, duration);
+
+        assertEq(rwdController.rewardRate(), 1e18);
+
+        skip(duration);
+
+        assertEq(rwdController.earned(alice), expectedEmission);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expectedEmission);
+
+        assertEq(rwdt.balanceOf(address(rwdController)), remainder);
+
+        skip(10 days);
+
+        // No additional rewards after periodFinish.
+        assertEq(rwdController.earned(alice), 0);
+    }
+
+    function test_rewards_totalClaimsNeverExceedFunding() public {
+        _initializeRewards();
+
+        _stake(alice, 600e6);
+        _stake(bob, 400e6);
+
+        uint256 duration = 10 days;
+        uint256 rate = 1e18;
+        uint256 funding = duration * rate;
+
+        _fundRewards(funding, duration);
+
+        skip(duration);
+
+        uint256 aliceEarned = rwdController.earned(alice);
+        uint256 bobEarned = rwdController.earned(bob);
+
+        assertEq(aliceEarned, funding * 60 / 100);
+        assertEq(bobEarned, funding * 40 / 100);
+
+        vm.prank(alice);
+        uint256 aliceClaimed = rwdController.claimRewards(alice);
+
+        vm.prank(bob);
+        uint256 bobClaimed = rwdController.claimRewards(bob);
+
+        uint256 totalClaimed = aliceClaimed + bobClaimed;
+
+        assertLe(totalClaimed, funding);
+
+        assertEq(rwdt.balanceOf(address(rwdController)), funding - totalClaimed);
+
+        // Claims cannot be repeated.
+        vm.prank(alice);
+        assertEq(rwdController.claimRewards(alice), 0);
+
+        vm.prank(bob);
+        assertEq(rwdController.claimRewards(bob), 0);
+    }
 }
