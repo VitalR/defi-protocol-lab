@@ -105,6 +105,9 @@ contract StakeToken is ERC4626, ReentrancyGuard {
             revert SlashExceedsLimit(assets, maximum);
         }
 
+        // Settle historical emission using old backing.
+        _checkpointGlobalRewards();
+
         _accountedAssets -= assets;
 
         IERC20(asset()).safeTransfer(UMBRELLA_CORE, assets);
@@ -137,6 +140,9 @@ contract StakeToken is ERC4626, ReentrancyGuard {
 
         cd.shares -= shares;
 
+        // Settle old emission before reducing backing.
+        _checkpointGlobalRewards();
+
         _accountedAssets -= assets;
 
         super._withdraw(caller, receiver, owner, assets, shares);
@@ -168,6 +174,14 @@ contract StakeToken is ERC4626, ReentrancyGuard {
             if (cd.shares > currentBalance) {
                 cd.shares = currentBalance;
             }
+        }
+    }
+
+    function _checkpointGlobalRewards() internal {
+        address controller = address(REWARDS_CONTROLLER);
+
+        if (controller != address(0)) {
+            IRewardsController(controller).checkpointGlobal(totalAssets(), totalSupply());
         }
     }
 

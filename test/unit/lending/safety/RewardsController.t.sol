@@ -969,4 +969,225 @@ contract RewardsControllerTest is Test {
         vm.prank(bob);
         assertEq(rwdController.claimRewards(bob), 0);
     }
+
+    //===============================================
+
+    function test_fixedSchedule_fundsExactlyOnce() public {
+        uint256 amount = 1000e18;
+        uint256 duration = 10 days;
+
+        rwdt.mint(admin, amount);
+
+        vm.startPrank(admin);
+
+        rwdt.approve(address(rwdController), amount);
+
+        uint256 adminBefore = rwdt.balanceOf(admin);
+
+        rwdController.notifyRewardAmount(amount, duration);
+
+        vm.stopPrank();
+
+        assertEq(rwdt.balanceOf(admin), adminBefore - amount);
+
+        assertEq(rwdt.balanceOf(address(rwdController)), amount);
+
+        assertEq(uint256(rwdController.emissionMode()), uint256(RewardsController.EmissionMode.FIXED));
+    }
+
+    // Dynamic Emission
+
+    // RewardsController
+    //     │
+    //     ├── FIXED
+    //     │     └── constant rewardRate
+    //     │
+    //     └── DYNAMIC
+    //         └── EmissionCurve(
+    //                 StakeToken.totalAssets(),
+    //                 targetLiquidity,
+    //                 maxRewardRate
+    //             )
+    //                     │
+    //                     ▼
+    //             Global reward index
+    //                     │
+    //                     ▼
+    //             Individual reward accounting
+    //                     │
+    //                     ▼
+    //                 Claims
+
+    function _fundDynamicRewards(uint256 amount, uint256 duration, uint256 target) internal {
+        rwdt.mint(admin, amount);
+
+        vm.startPrank(admin);
+        rwdt.approve(address(rwdController), amount);
+
+        rwdController.notifyDynamicRewardAmount(amount, duration, target);
+
+        vm.stopPrank();
+    }
+
+    function test_dynamicEmission_depositSettlesOldRate() public {
+        _initializeRewards();
+
+        _stake(alice, 500e6);
+
+        uint256 duration = 30 days;
+        uint256 maxRate = 10e18;
+
+        _fundDynamicRewards(duration * maxRate, duration, 1000e6);
+
+        assertEq(rwdController.currentEmissionRate(), 75e17); // 7.5 RWD/sec
+
+        skip(10 days);
+
+        _stake(bob, 500e6);
+
+        assertEq(rwdController.earned(alice), 10 days * 75e17);
+
+        assertEq(rwdController.earned(bob), 0);
+
+        // Backing reaches target: maximum emission.
+        assertEq(rwdController.currentEmissionRate(), maxRate);
+
+        skip(1 days);
+
+        // Alice owned all shares during first 10 days,
+        // then half the shares during the next day.
+        assertEq(rwdController.earned(alice), 10 days * 75e17 + 1 days * 5e18);
+
+        assertEq(rwdController.earned(bob), 1 days * 5e18);
+    }
+
+    function test_dynamicEmission_withdrawSettlesOldRate() public {
+        _initializeRewards();
+
+        _stake(alice, 500e6);
+        _stake(bob, 500e6);
+
+        uint256 duration = 40 days;
+        uint256 maxRate = 10e18;
+
+        _fundDynamicRewards(duration * maxRate, duration, 1000e6);
+
+        vm.prank(bob);
+        stkUSDC.cooldown();
+
+        skip(20 days);
+
+        uint256 bobEarned = rwdController.earned(bob);
+
+        assertEq(bobEarned, 20 days * 5e18);
+
+        vm.prank(bob);
+        stkUSDC.redeem(500e6, bob, bob);
+
+        assertEq(stkUSDC.balanceOf(bob), 0);
+        assertEq(stkUSDC.totalAssets(), 500e6);
+
+        // Previous period was settled at 10 RWD/sec.
+        assertEq(rwdController.earned(bob), bobEarned);
+
+        // Future period uses 7.5 RWD/sec.
+        assertEq(rwdController.currentEmissionRate(), 75e17);
+
+        skip(1 days);
+
+        assertEq(rwdController.earned(bob), bobEarned);
+
+        assertEq(rwdController.earned(alice), 20 days * 5e18 + 1 days * 75e17);
+    }
+
+    function test_dynamicEmission_slashSettlesOldRate() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 30 days;
+        uint256 maxRate = 10e18;
+
+        _fundDynamicRewards(duration * maxRate, duration, 1000e6);
+
+        skip(10 days);
+
+        uint256 earnedBefore = rwdController.earned(alice);
+
+        assertEq(earnedBefore, 10 days * maxRate);
+
+        vm.prank(address(umbrella));
+        stkUSDC.slash(400e6);
+
+        assertEq(stkUSDC.totalAssets(), 600e6);
+        assertEq(stkUSDC.balanceOf(alice), 1000e6);
+
+        assertEq(rwdController.earned(alice), earnedBefore);
+
+        // E(0.6T) = Emax * (1.2 - 0.36) = 0.84 Emax
+        assertEq(rwdController.currentEmissionRate(), 84e17);
+
+        skip(10 days);
+
+        uint256 expected = 10 days * 10e18 + 10 days * 84e17;
+
+        assertEq(rwdController.earned(alice), expected);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expected);
+        assertEq(rwdt.balanceOf(alice), expected);
+    }
+
+    function test_rewards_switchingEmissionModesPreservesAccrued() public {
+        _initializeRewards();
+        _stake(alice, 500e6);
+
+        uint256 duration = 10 days;
+
+        // Schedule #1: FIXED at 10 RWD/sec.
+        _fundRewards(duration * 10e18, duration);
+
+        skip(duration);
+
+        uint256 firstPeriod = duration * 10e18;
+
+        assertEq(rwdController.earned(alice), firstPeriod);
+
+        // Schedule #2: DYNAMIC, backing = 50% target.
+        _fundDynamicRewards(duration * 10e18, duration, 1000e6);
+
+        assertEq(uint256(rwdController.emissionMode()), uint256(RewardsController.EmissionMode.DYNAMIC));
+
+        assertEq(rwdController.currentEmissionRate(), 75e17);
+
+        skip(duration);
+
+        uint256 secondPeriod = duration * 75e17;
+
+        assertEq(rwdController.earned(alice), firstPeriod + secondPeriod);
+
+        // Schedule #3: FIXED at 5 RWD/sec.
+        _fundRewards(duration * 5e18, duration);
+
+        assertEq(uint256(rwdController.emissionMode()), uint256(RewardsController.EmissionMode.FIXED));
+
+        assertEq(rwdController.currentEmissionRate(), 5e18);
+
+        skip(duration);
+
+        uint256 expected = firstPeriod + secondPeriod + duration * 5e18;
+
+        assertEq(rwdController.earned(alice), expected);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, expected);
+        assertEq(rwdt.balanceOf(alice), expected);
+        assertEq(rwdController.earned(alice), 0);
+
+        // Unused funds.
+        assertEq(rwdt.balanceOf(address(rwdController)), duration * (10e18 - 75e17));
+    }
 }
