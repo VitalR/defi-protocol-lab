@@ -50,5 +50,5 @@ jobs:
             echo "::warning::Contract size limit exceeded. Pool refactoring is required before deployment."
           fi
 
-      - name: Run tests
-        run: forge test -vvv
+      - name: Run tests (without fork)
+        run: forge test --no-match-path 'test/fork/**' -vvv
