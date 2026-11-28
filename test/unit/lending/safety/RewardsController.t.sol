@@ -1190,4 +1190,248 @@ contract RewardsControllerTest is Test {
         // Unused funds.
         assertEq(rwdt.balanceOf(address(rwdController)), duration * (10e18 - 75e17));
     }
+
+    function test_dynamicEmission_donationAndRescueDoNotChangeRate() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 30 days;
+        uint256 maxRate = 10e18;
+        uint256 target = 1000e6;
+        uint256 donation = 200e6;
+
+        _fundDynamicRewards(duration * maxRate, duration, target);
+
+        uint256 aliceShares = stkUSDC.balanceOf(alice);
+        uint256 accountedBefore = stkUSDC.totalAssets();
+        uint256 claimBefore = stkUSDC.previewRedeem(aliceShares);
+
+        assertEq(accountedBefore, 1000e6);
+        assertEq(rwdController.currentEmissionRate(), maxRate);
+
+        // Bob obtains stataUSDC without staking them.
+        usdc.mint(bob, donation);
+
+        vm.startPrank(bob);
+
+        usdc.approve(address(stataUSDC), donation);
+        stataUSDC.deposit(donation, bob);
+
+        // Accidental direct transfer to StakeToken.
+        stataUSDC.transfer(address(stkUSDC), donation);
+
+        vm.stopPrank();
+
+        // Actual token balance changed; accounted backing did not.
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), 1200e6);
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), donation);
+
+        // Donation must not alter the dynamic reward rate.
+        assertEq(rwdController.currentEmissionRate(), maxRate);
+        assertEq(stkUSDC.previewRedeem(aliceShares), claimBefore);
+
+        skip(1 days);
+
+        // Emission remains unchanged during the donation period.
+        assertEq(rwdController.earned(alice), 1 days * maxRate);
+
+        // Authorized rescue; tests StakeToken's access boundary.
+        // vm.prank(address(configurator));
+        // stkUSDC.rescueToken(address(stataUSDC), bob, donation);
+
+        _initializeStakeToken();
+
+        vm.prank(admin);
+        configurator.setDeficitBackstop(address(umbrella));
+
+        // Later, after donation:
+        vm.prank(admin);
+        configurator.rescueStakeToken(address(stkUSDC), address(stataUSDC), bob, donation);
+
+        assertEq(stataUSDC.balanceOf(bob), donation);
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), accountedBefore);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        // User backing, shares and reward rate are unchanged.
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stkUSDC.balanceOf(alice), aliceShares);
+        assertEq(stkUSDC.previewRedeem(aliceShares), claimBefore);
+        assertEq(rwdController.currentEmissionRate(), maxRate);
+
+        skip(1 days);
+
+        assertEq(rwdController.earned(alice), 2 days * maxRate);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, 2 days * maxRate);
+        assertEq(rwdt.balanceOf(alice), claimed);
+    }
+
+    function test_recovery_cannotWithdrawReservedRewards() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        uint256 budget = duration * 1e18;
+
+        _fundRewards(budget, duration);
+
+        assertEq(rwdController.reservedRewards(), budget);
+        assertEq(rwdController.maxRecoverableRewards(), 0);
+
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(RewardsController.InsufficientRecoverableRewards.selector, 1e18, 0));
+
+        rwdController.recoverUnreservedRewards(admin, 1e18);
+
+        skip(duration);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, budget);
+        assertEq(rwdController.reservedRewards(), 0);
+    }
+
+    function test_recovery_canWithdrawUnreservedRewards() public {
+        _initializeRewards();
+        _stake(alice, 1000e6);
+
+        uint256 duration = 10 days;
+        uint256 budget = duration * 1e18;
+        uint256 extra = 200e18;
+
+        _fundRewards(budget, duration);
+
+        // An unrelated party accidentally sends RWD.
+        rwdt.mint(bob, extra);
+
+        vm.prank(bob);
+        rwdt.transfer(address(rwdController), extra);
+
+        assertEq(rwdController.maxRecoverableRewards(), extra);
+
+        vm.prank(admin);
+        rwdController.recoverUnreservedRewards(admin, extra);
+
+        assertEq(rwdt.balanceOf(admin), extra);
+        assertEq(rwdController.maxRecoverableRewards(), 0);
+
+        // Scheduled rewards remain fully backed.
+        skip(duration);
+
+        vm.prank(alice);
+        uint256 claimed = rwdController.claimRewards(alice);
+
+        assertEq(claimed, budget);
+        assertEq(rwdt.balanceOf(alice), budget);
+    }
+
+    // Admin
+    // │
+    // ▼
+    // PoolConfigurator.onlyOwner
+    // │
+    // ▼
+    // Pool.deficitBackstop()
+    // │
+    // ▼
+    // UmbrellaCore.STAKE_TOKEN()
+    // │
+    // ▼
+    // StakeToken.onlyConfigurator
+    // │
+    // ▼
+    // StakeToken.maxRescue()
+    // │
+    // ▼
+    // stataUSDC.transfer(bob)
+    function test_rescue_governanceForwardingSucceeds() public {
+        _initializeStakeToken();
+
+        vm.prank(admin);
+        configurator.setDeficitBackstop(address(umbrella));
+
+        // Alice provides legitimate staking capital.
+        _stake(alice, 1000e6);
+
+        uint256 aliceShares = stkUSDC.balanceOf(alice);
+        uint256 accountedBefore = stkUSDC.totalAssets();
+        uint256 claimBefore = stkUSDC.previewRedeem(aliceShares);
+
+        assertEq(accountedBefore, 1000e6);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        // Bob obtains 100 stataUSDC and accidentally
+        // transfers them directly to StakeToken.
+        uint256 donation = 100e6;
+
+        usdc.mint(bob, donation);
+
+        vm.startPrank(bob);
+        usdc.approve(address(stataUSDC), donation);
+        stataUSDC.deposit(donation, bob);
+        stataUSDC.transfer(address(stkUSDC), donation);
+        vm.stopPrank();
+
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), 1100e6);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), donation);
+
+        // Real governance call path:
+        // admin -> configurator -> registered StakeToken.
+        vm.prank(admin);
+        configurator.rescueStakeToken(address(stkUSDC), address(stataUSDC), bob, donation);
+
+        // Bob recovers the mistakenly transferred tokens.
+        assertEq(stataUSDC.balanceOf(bob), donation);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        // No impact on staking accounting.
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stkUSDC.totalSupply(), aliceShares);
+        assertEq(stkUSDC.balanceOf(alice), aliceShares);
+        assertEq(stkUSDC.previewRedeem(aliceShares), claimBefore);
+
+        // The contract still holds all accounted backing.
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), accountedBefore);
+    }
+
+    function test_rescue_rejectsUnregisteredStakeToken() public {
+        _initializeStakeToken();
+
+        vm.prank(admin);
+        configurator.setDeficitBackstop(address(umbrella));
+
+        // Valid contract dependencies, but NOT registered.
+        StakeToken unregistered = new StakeToken(stataUSDC, address(umbrella), 100e6, provider);
+
+        assertEq(unregistered.UMBRELLA_CORE(), address(umbrella));
+
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(PoolConfigurator.InvalidStakeToken.selector, address(unregistered)));
+
+        configurator.rescueStakeToken(address(unregistered), address(stataUSDC), bob, 100e6);
+    }
+
+    function test_rescue_forwardingRejectsUnauthorized() public {
+        vm.prank(alice);
+        vm.expectRevert();
+
+        configurator.rescueStakeToken(address(stkUSDC), address(stataUSDC), alice, 100e6);
+    }
+
+    function test_rescue_revertsWithoutRegisteredBackstop() public {
+        _initializeStakeToken();
+
+        // Pool.deficitBackstop() is still address(0).
+
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(PoolConfigurator.InvalidUmbrellaCore.selector, address(0)));
+
+        configurator.rescueStakeToken(address(stkUSDC), address(stataUSDC), bob, 100e6);
+    }
 }

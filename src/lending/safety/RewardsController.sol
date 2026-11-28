@@ -21,10 +21,13 @@ contract RewardsController is Ownable2Step, ReentrancyGuard {
     error RewardScheduleActive();
     error InsufficientRewardFunding(uint256 expected, uint256 received);
     error InvalidReceiver();
+    error ProtectedRewardToken();
+    error InsufficientRecoverableRewards(uint256 requested, uint256 available);
 
     event RewardScheduleStarted(uint256 fundedAmount, uint256 rewardRate, uint256 periodFinish);
     event RewardsClaimed(address indexed user, address indexed receiver, uint256 amount);
     event EmissionModeConfigured(EmissionMode mode, uint256 targetLiquidity);
+    event UnreservedRewardsRecovered(address indexed receiver, uint256 amount);
 
     IERC20 public immutable REWARD_TOKEN;
     IERC4626 public immutable STAKE_TOKEN;
@@ -35,6 +38,8 @@ contract RewardsController is Ownable2Step, ReentrancyGuard {
     uint256 public periodFinish;
     uint256 public lastUpdateTime;
     uint256 public rewardPerTokenStored;
+
+    uint256 public reservedRewards;
 
     enum EmissionMode {
         FIXED,
@@ -111,31 +116,12 @@ contract RewardsController is Ownable2Step, ReentrancyGuard {
         }
 
         accruedRewards[user] = 0;
+        reservedRewards -= amount;
 
         REWARD_TOKEN.safeTransfer(receiver, amount);
 
         emit RewardsClaimed(user, receiver, amount);
     }
-
-    // function rewardPerToken() public view returns (uint256) {
-    //     uint256 supply = STAKE_TOKEN.totalSupply();
-
-    //     if (supply == 0) {
-    //         return rewardPerTokenStored;
-    //     }
-
-    //     uint256 applicableTime = lastTimeRewardApplicable();
-
-    //     if (applicableTime <= lastUpdateTime) {
-    //         return rewardPerTokenStored;
-    //     }
-
-    //     uint256 elapsed = applicableTime - lastUpdateTime;
-
-    //     uint256 emitted = elapsed * rewardRate;
-
-    //     return rewardPerTokenStored + Math.mulDiv(emitted, PRECISION, supply, Math.Rounding.Floor);
-    // }
 
     function earned(address user) public view returns (uint256) {
         uint256 indexDelta = rewardPerToken() - userRewardPerTokenPaid[user];
@@ -221,6 +207,9 @@ contract RewardsController is Ownable2Step, ReentrancyGuard {
             revert InvalidRewardAmount();
         }
 
+        uint256 newCommitment = newRate * duration;
+        reservedRewards += newCommitment;
+
         // Configure the NEXT schedule only after settling the past.
         emissionMode = mode;
         targetLiquidity = target;
@@ -234,23 +223,41 @@ contract RewardsController is Ownable2Step, ReentrancyGuard {
         emit EmissionModeConfigured(mode, target);
     }
 
-    // function _checkpoint(address user, uint256 balanceBefore, uint256 supplyBefore) internal {
-    //     uint256 applicableTime = lastTimeRewardApplicable();
-    //     uint256 updatedIndex = rewardPerTokenStored;
+    function rescueToken(IERC20 token, address receiver, uint256 amount) external onlyOwner nonReentrant {
+        if (address(token) == address(0)) {
+            revert InvalidDependency();
+        }
 
-    //     if (supplyBefore != 0 && applicableTime > lastUpdateTime) {
-    //         uint256 emitted = (applicableTime - lastUpdateTime) * rewardRate;
+        if (address(token) == address(REWARD_TOKEN)) {
+            revert ProtectedRewardToken();
+        }
 
-    //         updatedIndex += Math.mulDiv(emitted, PRECISION, supplyBefore, Math.Rounding.Floor);
-    //     }
+        if (receiver == address(0)) {
+            revert InvalidReceiver();
+        }
 
-    //     rewardPerTokenStored = updatedIndex;
-    //     lastUpdateTime = applicableTime;
+        token.safeTransfer(receiver, amount);
+    }
 
-    //     uint256 pending =
-    //         Math.mulDiv(balanceBefore, updatedIndex - userRewardPerTokenPaid[user], PRECISION, Math.Rounding.Floor);
+    function maxRecoverableRewards() public view returns (uint256) {
+        uint256 balance = REWARD_TOKEN.balanceOf(address(this));
 
-    //     accruedRewards[user] += pending;
-    //     userRewardPerTokenPaid[user] = updatedIndex;
-    // }
+        return balance > reservedRewards ? balance - reservedRewards : 0;
+    }
+
+    function recoverUnreservedRewards(address receiver, uint256 amount) external onlyOwner nonReentrant {
+        if (receiver == address(0)) {
+            revert InvalidReceiver();
+        }
+
+        uint256 available = maxRecoverableRewards();
+
+        if (amount > available) {
+            revert InsufficientRecoverableRewards(amount, available);
+        }
+
+        REWARD_TOKEN.safeTransfer(receiver, amount);
+
+        emit UnreservedRewardsRecovered(receiver, amount);
+    }
 }

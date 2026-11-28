@@ -5,11 +5,18 @@ import { Ownable2Step, Ownable } from "@openzeppelin/contracts/access/Ownable2St
 import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvider.sol";
 import { IPool } from "src/lending/interfaces/IPool.sol";
 import { IStakeToken } from "src/lending/interfaces/IStakeToken.sol";
+import { UmbrellaCore } from "src/lending/safety/UmbrellaCore.sol";
 
 contract PoolConfigurator is Ownable2Step {
     error ZeroAddress();
     error PoolNotConfigured();
     error InvalidAddressProvider(address addressProvider);
+    error InvalidStakeToken(address stakeToken);
+    error InvalidUmbrellaCore(address umbrellaCore);
+
+    event StakeTokensRescued(
+        address indexed stakeToken, address indexed token, address indexed receiver, uint256 amount
+    );
 
     IPoolAddressProvider public immutable ADDRESSES_PROVIDER;
 
@@ -87,5 +94,42 @@ contract PoolConfigurator is Ownable2Step {
         require(stakeToken != address(0) && controller != address(0), ZeroAddress());
 
         IStakeToken(stakeToken).initializeRewardsController(controller);
+    }
+
+    function rescueStakeToken(address stakeToken, address token, address receiver, uint256 amount) external onlyOwner {
+        address pool = ADDRESSES_PROVIDER.getPool();
+
+        if (pool == address(0)) {
+            revert PoolNotConfigured();
+        }
+
+        // Trusted backstop registered in our Pool.
+        address umbrella = IPool(pool).deficitBackstop();
+
+        if (umbrella == address(0) || umbrella.code.length == 0) {
+            revert InvalidUmbrellaCore(umbrella);
+        }
+
+        if (stakeToken == address(0) || stakeToken.code.length == 0) {
+            revert InvalidStakeToken(stakeToken);
+        }
+
+        // UmbrellaCore registers exactly one StakeToken.
+        // This is our source of truth.
+        if (address(UmbrellaCore(umbrella).STAKE_TOKEN()) != stakeToken) {
+            revert InvalidStakeToken(stakeToken);
+        }
+
+        // Validate reverse ownership and provider identity.
+        if (
+            IStakeToken(stakeToken).UMBRELLA_CORE() != umbrella
+                || IStakeToken(stakeToken).ADDRESSES_PROVIDER() != address(ADDRESSES_PROVIDER)
+        ) {
+            revert InvalidStakeToken(stakeToken);
+        }
+
+        IStakeToken(stakeToken).rescueToken(token, receiver, amount);
+
+        emit StakeTokensRescued(stakeToken, token, receiver, amount);
     }
 }
