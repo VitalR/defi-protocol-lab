@@ -18,6 +18,7 @@ import { DecimalMath, Math } from "src/common/math/DecimalMath.sol";
 import { MockWETH } from "test/mocks/MockWETH.sol";
 import { MockUSDC } from "test/mocks/MockUSDC.sol";
 import { MockWBTC } from "test/mocks/MockWBTC.sol";
+import { MockRWD } from "test/mocks/MockRWD.sol";
 import { MockERC20Decimals } from "test/mocks/MockERC20Decimals.sol";
 import { MockFeeOnTransferERC20 } from "test/mocks/MockFeeOnTransferERC20.sol";
 import { PoolHarness } from "test/helpers/PoolHarness.sol";
@@ -477,6 +478,104 @@ contract StakeTokenTest is Test {
         stkUSDC.slash(901e6);
 
         assertEq(stkUSDC.totalAssets(), 1000e6);
+    }
+
+    function test_rescue_underlyingExcessOnly() public {
+        _setupDepositInStakeToken();
+
+        uint256 accountedBefore = stkUSDC.totalAssets();
+        uint256 supplyBefore = stkUSDC.totalSupply();
+        uint256 bobShares = stkUSDC.balanceOf(bob);
+        uint256 bobClaimBefore = stkUSDC.previewRedeem(bobShares);
+
+        assertEq(accountedBefore, 1000e6);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        // Simulate an accidental transfer.
+        usdc.mint(alice, 150e6);
+
+        vm.startPrank(alice);
+        usdc.approve(address(stataUSDC), 150e6);
+        stataUSDC.deposit(150e6, alice);
+        stataUSDC.transfer(address(stkUSDC), 150e6);
+        vm.stopPrank();
+
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), 1150e6);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 150e6);
+
+        // In unit tests, simulate the registered configurator.
+        vm.prank(address(configurator));
+        stkUSDC.rescueToken(address(stataUSDC), alice, 150e6);
+
+        assertEq(stataUSDC.balanceOf(alice), 150e6);
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        // Nothing changed in ERC-4626 accounting.
+        assertEq(stkUSDC.totalAssets(), accountedBefore);
+        assertEq(stkUSDC.totalSupply(), supplyBefore);
+        assertEq(stkUSDC.balanceOf(bob), bobShares);
+        assertEq(stkUSDC.previewRedeem(bobShares), bobClaimBefore);
+    }
+
+    // Governance invokes rescue
+    //             ↓
+    // Attempts to withdraw staker backing
+    //             ↓
+    // Revert
+    function test_rescue_cannotWithdrawAccountedBacking() public {
+        _setupDepositInStakeToken();
+
+        assertEq(stkUSDC.maxRescue(address(stataUSDC)), 0);
+
+        vm.prank(address(configurator));
+        vm.expectRevert(abi.encodeWithSelector(StakeToken.RescueExceedsAvailable.selector, 1, 0));
+
+        stkUSDC.rescueToken(address(stataUSDC), admin, 1);
+
+        assertEq(stkUSDC.totalAssets(), 1000e6);
+        assertEq(stataUSDC.balanceOf(address(stkUSDC)), 1000e6);
+    }
+
+    function test_rescue_revertsUnauthorized() public {
+        _setupDepositInStakeToken();
+
+        vm.prank(alice);
+        vm.expectRevert(StakeToken.OnlyConfigurator.selector);
+
+        stkUSDC.rescueToken(address(stataUSDC), alice, 100e6);
+    }
+
+    function test_rescue_reverts() public {
+        _setupDepositInStakeToken();
+
+        vm.prank(address(configurator));
+        vm.expectRevert();
+
+        stkUSDC.rescueToken(address(this), alice, 100e6);
+
+        vm.prank(address(configurator));
+        vm.expectRevert();
+
+        stkUSDC.rescueToken(address(stataUSDC), address(0), 100e6);
+    }
+
+    function test_rescue_foreignERC20() public {
+        _setupDepositInStakeToken();
+
+        MockRWD rewardToken = new MockRWD();
+        rewardToken.mint(address(stkUSDC), 100e18);
+
+        assertEq(stkUSDC.maxRescue(address(rewardToken)), 100e18);
+
+        vm.prank(address(configurator));
+        stkUSDC.rescueToken(address(rewardToken), admin, 100e18);
+
+        assertEq(rewardToken.balanceOf(admin), 100e18);
+        assertEq(rewardToken.balanceOf(address(stkUSDC)), 0);
+
+        assertEq(stkUSDC.totalAssets(), 1000e6);
+        assertEq(stkUSDC.balanceOf(bob), 1000e6);
     }
 }
 

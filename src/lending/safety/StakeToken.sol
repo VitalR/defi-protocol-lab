@@ -22,10 +22,14 @@ contract StakeToken is ERC4626, ReentrancyGuard {
     error OnlyConfigurator();
     error SlashExceedsLimit(uint256 requested, uint256 maximum);
     error RewardsControllerAlreadyInitialized();
+    error InvalidRescueToken();
+    error InvalidRescueReceiver();
+    error RescueExceedsAvailable(uint256 requested, uint256 maximum);
 
     event CooldownActivated(address indexed user, uint256 shares, uint40 end);
     event Slashed(uint256 assets, uint256 remainingAssets);
     event RewardsControllerInitialized(address indexed controller);
+    event TokensRescued(address indexed token, address indexed receiver, uint256 amount);
 
     IPoolAddressProvider public immutable ADDRESSES_PROVIDER;
 
@@ -223,5 +227,37 @@ contract StakeToken is ERC4626, ReentrancyGuard {
 
     function totalAssets() public view override returns (uint256) {
         return _accountedAssets;
+    }
+
+    function rescueToken(address token, address receiver, uint256 amount) external onlyConfigurator nonReentrant {
+        if (receiver == address(0)) {
+            revert InvalidRescueReceiver();
+        }
+
+        uint256 maximum = maxRescue(token);
+
+        if (amount > maximum) {
+            revert RescueExceedsAvailable(amount, maximum);
+        }
+
+        IERC20(token).safeTransfer(receiver, amount);
+
+        emit TokensRescued(token, receiver, amount);
+    }
+
+    function maxRescue(address token) public view returns (uint256) {
+        if (token == address(0) || token == address(this) || token.code.length == 0) {
+            revert InvalidRescueToken();
+        }
+
+        uint256 balance = IERC20(token).balanceOf(address(this));
+
+        if (token == asset()) {
+            uint256 accounted = totalAssets();
+
+            return balance > accounted ? balance - accounted : 0;
+        }
+
+        return balance;
     }
 }
