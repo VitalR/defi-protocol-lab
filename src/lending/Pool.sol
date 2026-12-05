@@ -4,7 +4,6 @@ pragma solidity ^0.8.35;
 import { IERC20Metadata } from "@openzeppelin/contracts/interfaces/IERC20Metadata.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-import { IPool } from "src/lending/interfaces/IPool.sol";
 import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvider.sol";
 import { IIndexProvider } from "src/lending/interfaces/IIndexProvider.sol";
 import { IAssetOracle } from "src/lending/interfaces/IAssetOracle.sol";
@@ -16,8 +15,9 @@ import { TokenTransfer } from "src/common/token/TokenTransfer.sol";
 import { ScaledDebtToken } from "src/lending/tokens/ScaledDebtToken.sol";
 import { ScaledSupplyToken } from "src/lending/tokens/ScaledSupplyToken.sol";
 import { PoolConfigurator } from "src/lending/PoolConfigurator.sol";
+import { PoolStorage } from "src/lending/PoolStorage.sol";
 
-contract Pool is IPool, ReentrancyGuard {
+contract Pool is ReentrancyGuard, PoolStorage {
     using TokenTransfer for IERC20Metadata;
 
     error ZeroAddress();
@@ -110,13 +110,6 @@ contract Pool is IPool, ReentrancyGuard {
     uint256 public constant CLOSE_FACTOR_HF_THRESHOLD = 0.95e18;
 
     IPoolAddressProvider public immutable override ADDRESSES_PROVIDER;
-
-    address public deficitBackstop;
-
-    mapping(address asset => DataTypes.ReserveData reserve) internal _reserves;
-    address[] internal _reservesList;
-
-    mapping(address user => mapping(address asset => bool enabled)) internal _usingAsCollateral;
 
     modifier onlyConfigurator() {
         require(msg.sender == ADDRESSES_PROVIDER.getPoolConfigurator(), OnlyConfigurator(msg.sender));
