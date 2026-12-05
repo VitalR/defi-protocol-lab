@@ -6,6 +6,7 @@ import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvide
 import { IPool } from "src/lending/interfaces/IPool.sol";
 import { IStakeToken } from "src/lending/interfaces/IStakeToken.sol";
 import { UmbrellaCore } from "src/lending/safety/UmbrellaCore.sol";
+import { ConfiguratorLogic } from "src/lending/libraries/ConfiguratorLogic.sol";
 
 contract PoolConfigurator is Ownable2Step {
     error ZeroAddress();
@@ -34,7 +35,7 @@ contract PoolConfigurator is Ownable2Step {
 
         require(pool != address(0), PoolNotConfigured());
 
-        IPool(pool).initReserve(asset);
+        ConfiguratorLogic.executeInitReserve(IPool(pool), asset);
     }
 
     function configureReserve(

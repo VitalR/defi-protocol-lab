@@ -54,6 +54,8 @@ contract Pool is IPool, ReentrancyGuard {
     error DeficitNotFound(address asset);
     error CoverageExceedsDeficit(uint256 requested, uint256 available);
     error CoverageTooSmall();
+    error InvalidSupplyToken(address token);
+    error InvalidDebtToken(address token);
 
     event ReserveInitialized(
         address indexed asset, address indexed supplyToken, address indexed debtToken, uint8 decimals
@@ -129,9 +131,8 @@ contract Pool is IPool, ReentrancyGuard {
         ADDRESSES_PROVIDER = IPoolAddressProvider(addressProvider);
     }
 
-    function initReserve(address asset) external onlyConfigurator {
+    function initReserve(address asset, address supplyToken, address debtToken) external onlyConfigurator {
         require(asset != address(0), ZeroAddress());
-
         require(asset.code.length > 0, InvalidUnderlying(asset));
 
         DataTypes.ReserveData storage reserve = _reserves[asset];
@@ -142,22 +143,21 @@ contract Pool is IPool, ReentrancyGuard {
 
         require(assetDecimals <= DecimalMath.WAD_DECIMALS, UnsupportedAssetDecimals(assetDecimals));
 
-        string memory assetSymbol = IERC20Metadata(asset).symbol();
+        require(supplyToken != address(0) && supplyToken.code.length > 0, InvalidSupplyToken(supplyToken));
 
-        ScaledSupplyToken supplyToken = new ScaledSupplyToken(
-            address(this),
-            asset,
-            string.concat("Indexed Supply ", assetSymbol),
-            string.concat("a", assetSymbol),
-            assetDecimals
+        require(debtToken != address(0) && debtToken.code.length > 0, InvalidDebtToken(debtToken));
+
+        require(
+            ScaledSupplyToken(supplyToken).POOL() == address(this)
+                && ScaledSupplyToken(supplyToken).UNDERLYING_ASSET() == asset
+                && ScaledSupplyToken(supplyToken).decimals() == assetDecimals,
+            InvalidSupplyToken(supplyToken)
         );
 
-        ScaledDebtToken debtToken = new ScaledDebtToken(
-            address(this),
-            asset,
-            string.concat("Variable Debt ", assetSymbol),
-            string.concat("vd", assetSymbol),
-            assetDecimals
+        require(
+            ScaledDebtToken(debtToken).POOL() == address(this) && ScaledDebtToken(debtToken).UNDERLYING() == asset
+                && ScaledDebtToken(debtToken).decimals() == assetDecimals,
+            InvalidDebtToken(debtToken)
         );
 
         DataTypes.ReserveState storage state = reserve.state;
@@ -171,14 +171,14 @@ contract Pool is IPool, ReentrancyGuard {
         state.reserveFactor = DEFAULT_RESERVE_FACTOR;
         state.lastUpdateTimestamp = block.timestamp;
 
-        reserve.supplyToken = address(supplyToken);
-        reserve.debtToken = address(debtToken);
+        reserve.supplyToken = supplyToken;
+        reserve.debtToken = debtToken;
         reserve.decimals = assetDecimals;
         reserve.initialized = true;
 
         _reservesList.push(asset);
 
-        emit ReserveInitialized(asset, address(supplyToken), address(debtToken), assetDecimals);
+        emit ReserveInitialized(asset, supplyToken, debtToken, assetDecimals);
     }
 
     function configureReserve(

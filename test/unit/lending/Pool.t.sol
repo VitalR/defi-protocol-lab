@@ -154,7 +154,7 @@ contract PoolTest is Test {
 
         vm.prank(admin);
         vm.expectRevert(abi.encodeWithSelector(Pool.OnlyConfigurator.selector, admin));
-        pool.initReserve(address(usdc));
+        pool.initReserve(address(usdc), address(0), address(0));
 
         MockERC20Decimals mockAsset19Decimals = new MockERC20Decimals("MockERC20Decimals", "M19D", 19);
         vm.prank(admin);
@@ -169,6 +169,161 @@ contract PoolTest is Test {
         vm.expectRevert(abi.encodeWithSelector(Pool.ReserveAlreadyInitialized.selector, address(weth)));
         configurator.initReserve(address(weth));
         vm.stopPrank();
+    }
+
+    function test_initReserve_registersCorrectTokenBindings() public {
+        _setPoolAddresses();
+
+        vm.prank(admin);
+        configurator.initReserve(address(usdc));
+
+        DataTypes.ReserveData memory reserve = pool.getReserveData(address(usdc));
+
+        ScaledSupplyToken supplyToken = ScaledSupplyToken(reserve.supplyToken);
+
+        ScaledDebtToken debtToken = ScaledDebtToken(reserve.debtToken);
+
+        assertTrue(reserve.initialized);
+
+        assertEq(supplyToken.POOL(), address(pool));
+        assertEq(debtToken.POOL(), address(pool));
+
+        assertEq(supplyToken.UNDERLYING_ASSET(), address(usdc));
+        assertEq(debtToken.UNDERLYING(), address(usdc));
+
+        assertEq(supplyToken.decimals(), 6);
+        assertEq(debtToken.decimals(), 6);
+
+        assertEq(supplyToken.name(), "Indexed Supply USDC");
+        assertEq(debtToken.name(), "Variable Debt USDC");
+
+        assertEq(supplyToken.symbol(), "aUSDC");
+        assertEq(debtToken.symbol(), "vdUSDC");
+
+        assertEq(supplyToken.scaledTotalSupply(), 0);
+        assertEq(debtToken.scaledTotalSupply(), 0);
+
+        assertEq(reserve.state.availableLiquidity, 0);
+        assertEq(reserve.state.deficit, 0);
+        assertEq(reserve.state.accruedToTreasuryScaled, 0);
+    }
+
+    function _deployUnregisteredReserveTokens(address asset)
+        internal
+        returns (ScaledSupplyToken supplyToken, ScaledDebtToken debtToken)
+    {
+        uint8 decimals = IERC20Metadata(asset).decimals();
+
+        supplyToken = new ScaledSupplyToken(address(pool), asset, "Test Supply", "aTEST", decimals);
+
+        debtToken = new ScaledDebtToken(address(pool), asset, "Test Debt", "vdTEST", decimals);
+    }
+
+    function test_initReserve_revertsWhenSupplyTokenPoolMismatch() public {
+        _setPoolAddresses();
+
+        (, ScaledDebtToken debtToken) = _deployUnregisteredReserveTokens(address(usdc));
+
+        ScaledSupplyToken invalidSupplyToken =
+            new ScaledSupplyToken(address(configurator), address(usdc), "Invalid Supply", "aINVALID", 6);
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidSupplyToken.selector, address(invalidSupplyToken)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(invalidSupplyToken), address(debtToken));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenDebtTokenUnderlyingMismatch() public {
+        _setPoolAddresses();
+
+        (ScaledSupplyToken supplyToken,) = _deployUnregisteredReserveTokens(address(usdc));
+
+        ScaledDebtToken invalidDebtToken =
+            new ScaledDebtToken(address(pool), address(weth), "Invalid Debt", "vdINVALID", 6);
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidDebtToken.selector, address(invalidDebtToken)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(supplyToken), address(invalidDebtToken));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenSupplyTokenDecimalsMismatch() public {
+        _setPoolAddresses();
+
+        (, ScaledDebtToken debtToken) = _deployUnregisteredReserveTokens(address(usdc));
+
+        ScaledSupplyToken invalidSupplyToken =
+            new ScaledSupplyToken(address(pool), address(usdc), "Invalid Supply", "aINVALID", 18);
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidSupplyToken.selector, address(invalidSupplyToken)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(invalidSupplyToken), address(debtToken));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenSupplyTokenZeroAddress() public {
+        _setPoolAddresses();
+
+        (, ScaledDebtToken debtToken) = _deployUnregisteredReserveTokens(address(usdc));
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidSupplyToken.selector, address(0)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(0), address(debtToken));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenSupplyTokenIsEOA() public {
+        _setPoolAddresses();
+
+        (, ScaledDebtToken debtToken) = _deployUnregisteredReserveTokens(address(usdc));
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidSupplyToken.selector, address(bob)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(bob), address(debtToken));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenDebtTokenZeroAddress() public {
+        _setPoolAddresses();
+
+        (ScaledSupplyToken supplyToken,) = _deployUnregisteredReserveTokens(address(usdc));
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidDebtToken.selector, address(0)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(supplyToken), address(0));
+
+        assertEq(pool.getReservesList().length, 0);
+    }
+
+    function test_initReserve_revertsWhenDebtTokenIsEOA() public {
+        _setPoolAddresses();
+
+        (ScaledSupplyToken supplyToken,) = _deployUnregisteredReserveTokens(address(usdc));
+
+        vm.expectRevert(abi.encodeWithSelector(Pool.InvalidDebtToken.selector, address(bob)));
+
+        vm.prank(address(configurator));
+
+        pool.initReserve(address(usdc), address(supplyToken), address(bob));
+
+        assertEq(pool.getReservesList().length, 0);
     }
 
     function test_getReserveData_revertsWhenUnsupportedAsset() public {

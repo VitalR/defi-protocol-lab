@@ -5,7 +5,7 @@ import { IPoolAddressProvider } from "src/lending/interfaces/IPoolAddressProvide
 import { DataTypes } from "src/lending/libraries/DataTypes.sol";
 
 interface IPool {
-    function initReserve(address asset) external;
+    function initReserve(address asset, address supplyToken, address debtToken) external;
 
     function configureReserve(
         address asset,
