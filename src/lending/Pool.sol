@@ -16,9 +16,11 @@ import { ScaledDebtToken } from "src/lending/tokens/ScaledDebtToken.sol";
 import { ScaledSupplyToken } from "src/lending/tokens/ScaledSupplyToken.sol";
 import { PoolConfigurator } from "src/lending/PoolConfigurator.sol";
 import { PoolStorage } from "src/lending/PoolStorage.sol";
+import { ReserveLogic } from "src/lending/libraries/ReserveLogic.sol";
 
 contract Pool is ReentrancyGuard, PoolStorage {
     using TokenTransfer for IERC20Metadata;
+    using ReserveLogic for DataTypes.ReserveData;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -98,12 +100,12 @@ contract Pool is ReentrancyGuard, PoolStorage {
     event DeficitCovered(address indexed asset, address indexed backstop, uint256 amount, uint256 scaledSharesBurned);
     event DeficitBackstopUpdated(address indexed previous, address indexed current);
 
-    uint256 public constant BASE_RATE = 0.02e18; // 2%
-    uint256 public constant SLOPE1 = 0.04e18; // 4%;  slope1 - pre-kink slope
-    uint256 public constant SLOPE2 = 0.75e18; // 75%; slope2 - post-kink slope
-    uint256 public constant OPTIMAL_UTILIZATION = 0.8e18; // 80%
-    uint256 public constant DEFAULT_RESERVE_FACTOR = 0.1e18; // 10%
-    uint256 public constant SECONDS_PER_YEAR = 365 days;
+    uint256 public constant BASE_RATE = ReserveLogic.BASE_RATE;
+    uint256 public constant SLOPE1 = ReserveLogic.SLOPE1;
+    uint256 public constant SLOPE2 = ReserveLogic.SLOPE2;
+    uint256 public constant OPTIMAL_UTILIZATION = ReserveLogic.OPTIMAL_UTILIZATION;
+    uint256 public constant DEFAULT_RESERVE_FACTOR = ReserveLogic.DEFAULT_RESERVE_FACTOR;
+    uint256 public constant SECONDS_PER_YEAR = ReserveLogic.SECONDS_PER_YEAR;
 
     uint256 public constant DEFAULT_CLOSE_FACTOR_WAD = 0.5e18;
     uint256 public constant MAX_CLOSE_FACTOR_WAD = 1e18;
@@ -251,7 +253,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
         DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
 
         // Coverage remains possible when reserve is paused.
-        _accrueReserve(asset);
+        reserve.updateState();
 
         uint256 deficit = reserve.state.deficit;
         require(deficit > 0, DeficitNotFound(asset));
@@ -289,7 +291,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
         require(!reserve.configuration.paused, ReservePaused(asset));
         require(!reserve.configuration.frozen, ReserveFrozen(asset));
 
-        _accrueReserve(asset);
+        reserve.updateState();
 
         uint256 supplyCap = reserve.configuration.supplyCap;
 
@@ -316,7 +318,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         ScaledSupplyToken(reserve.supplyToken).mintScaled(onBehalfOf, scaledAmount);
 
-        _updateRates(asset);
+        reserve.updateInterestRates();
 
         emit Supplied(asset, msg.sender, onBehalfOf, amount, scaledAmount);
     }
@@ -329,7 +331,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         require(!reserve.configuration.paused, ReservePaused(asset));
 
-        _accrueReserve(asset);
+        reserve.updateState();
 
         ScaledSupplyToken supplyToken = ScaledSupplyToken(reserve.supplyToken);
 
@@ -367,7 +369,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         supplyToken.transferUnderlyingTo(to, withdrawn);
 
-        _updateRates(asset);
+        reserve.updateInterestRates();
 
         emit Withdrawn(asset, msg.sender, to, withdrawn, scaledAmount);
     }
@@ -383,7 +385,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         require(reserve.configuration.borrowingEnabled, BorrowingDisabled(asset));
 
-        _accrueReserve(asset);
+        reserve.updateState();
 
         ScaledSupplyToken supplyToken = ScaledSupplyToken(reserve.supplyToken);
         ScaledDebtToken debtToken = ScaledDebtToken(reserve.debtToken);
@@ -420,7 +422,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         supplyToken.transferUnderlyingTo(msg.sender, amount);
 
-        _updateRates(asset);
+        reserve.updateInterestRates();
 
         emit Borrowed(asset, msg.sender, onBehalfOf, amount, scaledAmount);
     }
@@ -433,7 +435,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         require(!reserve.configuration.paused, ReservePaused(asset));
 
-        _accrueReserve(asset);
+        reserve.updateState();
 
         ScaledDebtToken debtToken = ScaledDebtToken(reserve.debtToken);
 
@@ -456,7 +458,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         debtToken.burnScaled(onBehalfOf, scaledAmount);
 
-        _updateRates(asset);
+        reserve.updateInterestRates();
 
         emit Repaid(asset, msg.sender, onBehalfOf, repaid, scaledAmount);
     }
@@ -503,10 +505,10 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         require(!debtReserve.configuration.paused, ReservePaused(debtAsset));
 
-        _accrueReserve(debtAsset);
+        debtReserve.updateState();
 
         if (collateralAsset != debtAsset) {
-            _accrueReserve(collateralAsset);
+            collateralReserve.updateState();
         }
 
         DataTypes.LiquidationLocalVars memory vars;
@@ -581,10 +583,10 @@ contract Pool is ReentrancyGuard, PoolStorage {
         // Recognize residual debt only if no collateral remains.
         _recognizeBadDebtIfNoCollateral(user);
 
-        _updateRates(debtAsset);
+        debtReserve.updateInterestRates();
 
         if (collateralAsset != debtAsset) {
-            _updateRates(collateralAsset);
+            collateralReserve.updateInterestRates();
         }
 
         emit LiquidationCall(
@@ -603,7 +605,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
             require(!reserve.configuration.paused, ReservePaused(asset));
 
-            _accrueReserve(asset);
+            reserve.updateState();
 
             uint256 scaledAmount = reserve.state.accruedToTreasuryScaled;
 
@@ -618,7 +620,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
                 emit MintedToTreasury(asset, treasury, actualAmount, scaledAmount);
             }
 
-            _updateRates(asset);
+            reserve.updateInterestRates();
         }
     }
 
@@ -672,11 +674,11 @@ contract Pool is ReentrancyGuard, PoolStorage {
     }
 
     function currentBorrowIndex(address asset) external view returns (uint256) {
-        return _currentBorrowIndex(asset);
+        return _getInitializedReserve(asset).getNormalizedDebt();
     }
 
     function currentLiquidityIndex(address asset) external view returns (uint256) {
-        return _currentLiquidityIndex(asset);
+        return _getInitializedReserve(asset).getNormalizedIncome();
     }
 
     function availableLiquidity(address asset) public view returns (uint256) {
@@ -702,7 +704,7 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
         return Math.mulDiv(
             ScaledSupplyToken(reserve.supplyToken).scaledTotalSupply(),
-            _currentLiquidityIndex(asset),
+            reserve.getNormalizedIncome(),
             DecimalMath.WAD,
             Math.Rounding.Floor
         );
@@ -711,34 +713,25 @@ contract Pool is ReentrancyGuard, PoolStorage {
     function totalDebt(address asset) public view returns (uint256) {
         DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
 
-        return Math.mulDiv(
-            ScaledDebtToken(reserve.debtToken).scaledTotalSupply(),
-            _currentBorrowIndex(asset),
-            DecimalMath.WAD,
-            Math.Rounding.Ceil
-        );
+        return reserve.totalDebtAtIndex(reserve.getNormalizedDebt());
     }
 
     function utilization(address asset) public view returns (uint256) {
         uint256 debt = totalDebt(asset);
-        uint256 totalLiquidity = availableLiquidity(asset) + debt;
 
-        if (totalLiquidity == 0) return 0;
-
-        return DecimalMath.ratioWad(debt, totalLiquidity, Math.Rounding.Trunc);
+        return ReserveLogic.calculateUtilization(availableLiquidity(asset), debt);
     }
 
     function borrowRate(address asset) public view returns (uint256) {
-        uint256 utilizationWad = utilization(asset);
-
-        return _borrowRate(utilizationWad);
+        return ReserveLogic.calculateBorrowRate(utilization(asset));
     }
 
     function liquidityRate(address asset) public view returns (uint256) {
         uint256 borrowRateWad = borrowRate(asset);
-        uint256 utilizationWad = utilization(asset);
 
-        return _liquidityRate(asset, borrowRateWad, utilizationWad);
+        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
+
+        return reserve.calculateLiquidityRate(borrowRateWad);
     }
 
     function unaccountedCash(address asset) external view returns (uint256) {
@@ -747,48 +740,6 @@ contract Pool is ReentrancyGuard, PoolStorage {
         uint256 cash = IERC20Metadata(asset).balanceOf(address(reserve.supplyToken));
 
         return cash > availableLiquidity(asset) ? cash - availableLiquidity(asset) : 0;
-    }
-
-    function _accrueReserve(address asset) internal {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-        DataTypes.ReserveState storage state = reserve.state;
-
-        if (block.timestamp == state.lastUpdateTimestamp) return;
-
-        uint256 newBorrowIndex = _previewBorrowIndex(asset, block.timestamp);
-        uint256 newLiquidityIndex = _previewLiquidityIndex(asset, block.timestamp);
-
-        uint256 scaledDebt = ScaledDebtToken(reserve.debtToken).scaledTotalSupply();
-
-        uint256 debtBefore = _scaledDebtToActual(scaledDebt, state.borrowIndex);
-
-        uint256 debtAfter = _scaledDebtToActual(scaledDebt, newBorrowIndex);
-
-        uint256 treasuryAccrual =
-            Math.mulDiv(debtAfter - debtBefore, state.reserveFactor, DecimalMath.WAD, Math.Rounding.Floor);
-
-        state.accruedToTreasuryScaled += Math.mulDiv(
-            treasuryAccrual, DecimalMath.WAD, newLiquidityIndex, Math.Rounding.Floor
-        );
-
-        state.borrowIndex = newBorrowIndex;
-        state.liquidityIndex = newLiquidityIndex;
-        state.lastUpdateTimestamp = block.timestamp;
-    }
-
-    function _updateRates(address asset) internal {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-        uint256 debt = _totalDebtAtIndex(asset, reserve.state.borrowIndex);
-
-        uint256 utilizationWad = _utilization(reserve.state.availableLiquidity, debt);
-
-        uint256 newBorrowRate = _borrowRate(utilizationWad);
-
-        uint256 newLiquidityRate = _liquidityRate(asset, newBorrowRate, utilizationWad);
-
-        reserve.state.currentBorrowRate = newBorrowRate;
-        reserve.state.currentLiquidityRate = newLiquidityRate;
     }
 
     function _recognizeBadDebtIfNoCollateral(address user) internal {
@@ -803,126 +754,24 @@ contract Pool is ReentrancyGuard, PoolStorage {
 
             if (scaledDebt == 0) continue;
 
-            _accrueReserve(asset);
+            reserve.updateState();
 
             uint256 index = reserve.state.borrowIndex;
 
-            uint256 debtBefore = _totalDebtAtIndex(asset, index);
+            uint256 debtBefore = reserve.totalDebtAtIndex(index);
 
             debtToken.burnScaled(user, scaledDebt);
 
-            uint256 debtAfter = _totalDebtAtIndex(asset, index);
+            uint256 debtAfter = reserve.totalDebtAtIndex(index);
 
             uint256 recognized = debtBefore - debtAfter;
 
             reserve.state.deficit += recognized;
 
-            _updateRates(asset);
+            reserve.updateInterestRates();
 
             emit DeficitCreated(asset, user, recognized);
         }
-    }
-
-    function _previewBorrowIndex(address asset, uint256 timestamp) internal view returns (uint256) {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-        require(
-            timestamp >= reserve.state.lastUpdateTimestamp,
-            InvalidTimestamp(timestamp, reserve.state.lastUpdateTimestamp)
-        );
-
-        uint256 elapsed = timestamp - reserve.state.lastUpdateTimestamp;
-        if (elapsed == 0) return reserve.state.borrowIndex;
-
-        uint256 growth = Math.mulDiv(
-            reserve.state.borrowIndex, reserve.state.currentBorrowRate, DecimalMath.WAD, Math.Rounding.Ceil
-        );
-        growth = Math.mulDiv(growth, elapsed, SECONDS_PER_YEAR, Math.Rounding.Ceil);
-
-        return reserve.state.borrowIndex + growth;
-    }
-
-    function _previewLiquidityIndex(address asset, uint256 timestamp) internal view returns (uint256) {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-        require(
-            timestamp >= reserve.state.lastUpdateTimestamp,
-            InvalidTimestamp(timestamp, reserve.state.lastUpdateTimestamp)
-        );
-
-        uint256 elapsed = timestamp - reserve.state.lastUpdateTimestamp;
-        if (elapsed == 0) return reserve.state.liquidityIndex;
-
-        uint256 growth = Math.mulDiv(
-            reserve.state.liquidityIndex, reserve.state.currentLiquidityRate, DecimalMath.WAD, Math.Rounding.Floor
-        );
-        growth = Math.mulDiv(growth, elapsed, SECONDS_PER_YEAR, Math.Rounding.Floor);
-
-        return reserve.state.liquidityIndex + growth;
-    }
-
-    function _utilization(uint256 liquidity, uint256 debt) internal pure returns (uint256) {
-        uint256 totalLiquidity = liquidity + debt;
-
-        if (totalLiquidity == 0) return 0;
-
-        return DecimalMath.ratioWad(debt, totalLiquidity, Math.Rounding.Trunc);
-    }
-
-    function _borrowRate(uint256 utilizationWad) internal pure returns (uint256) {
-        if (utilizationWad <= OPTIMAL_UTILIZATION) {
-            uint256 slopeContribution = Math.mulDiv(SLOPE1, utilizationWad, OPTIMAL_UTILIZATION, Math.Rounding.Trunc);
-            return BASE_RATE + slopeContribution;
-        }
-        uint256 excessUtilizationWad = DecimalMath.ratioWad(
-            (utilizationWad - OPTIMAL_UTILIZATION), (DecimalMath.WAD - OPTIMAL_UTILIZATION), Math.Rounding.Trunc
-        );
-
-        uint256 postKinkContribution = Math.mulDiv(SLOPE2, excessUtilizationWad, DecimalMath.WAD, Math.Rounding.Trunc);
-
-        return BASE_RATE + SLOPE1 + postKinkContribution;
-    }
-
-    function _liquidityRate(
-        address asset,
-        uint256 borrowRateWad,
-        uint256 /* utilizationWad */
-    )
-        internal
-        view
-        returns (uint256)
-    {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-        uint256 effectiveScaledSupply =
-            ScaledSupplyToken(reserve.supplyToken).scaledTotalSupply() + reserve.state.accruedToTreasuryScaled;
-
-        uint256 index = _currentLiquidityIndex(asset);
-
-        // Round the denominator up to avoid overstating the distribution rate.
-        uint256 effectiveSupply = Math.mulDiv(effectiveScaledSupply, index, DecimalMath.WAD, Math.Rounding.Ceil);
-
-        if (effectiveSupply == 0) return 0;
-
-        uint256 debt = _totalDebtAtIndex(asset, _currentBorrowIndex(asset));
-
-        uint256 grossSupplyRate = Math.mulDiv(borrowRateWad, debt, effectiveSupply, Math.Rounding.Floor);
-
-        return Math.mulDiv(
-            grossSupplyRate, DecimalMath.WAD - reserve.state.reserveFactor, DecimalMath.WAD, Math.Rounding.Floor
-        );
-    }
-
-    function _scaledDebtToActual(uint256 scaledDebt, uint256 index) internal pure returns (uint256) {
-        return Math.mulDiv(scaledDebt, index, DecimalMath.WAD, Math.Rounding.Ceil);
-    }
-
-    function _totalDebtAtIndex(address asset, uint256 index) internal view returns (uint256) {
-        DataTypes.ReserveData storage reserve = _getInitializedReserve(asset);
-
-        return Math.mulDiv(
-            ScaledDebtToken(reserve.debtToken).scaledTotalSupply(), index, DecimalMath.WAD, Math.Rounding.Ceil
-        );
     }
 
     function _getInitializedReserve(address asset) internal view returns (DataTypes.ReserveData storage reserve) {
@@ -932,11 +781,11 @@ contract Pool is ReentrancyGuard, PoolStorage {
     }
 
     function _currentBorrowIndex(address asset) internal view returns (uint256) {
-        return _previewBorrowIndex(asset, block.timestamp);
+        return _getInitializedReserve(asset).getNormalizedDebt();
     }
 
     function _currentLiquidityIndex(address asset) internal view returns (uint256) {
-        return _previewLiquidityIndex(asset, block.timestamp);
+        return _getInitializedReserve(asset).getNormalizedIncome();
     }
 
     function _hasAnySupply(address user) internal view returns (bool) {
